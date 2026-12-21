@@ -1,0 +1,15 @@
+{
+  "name": "Cafetería",
+  "short_name": "Cafetería",
+  "description": "Control de productos, ventas y stock de la cafetería",
+  "lang": "es",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f6efe6",
+  "theme_color": "#4a3326",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
