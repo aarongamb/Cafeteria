@@ -2,18 +2,23 @@
    Todo se guarda en el propio dispositivo; no necesita internet.
 
    Conceptos:
-   - producto: nombre, categoría y presentaciones de VENTA (Unidad, Caja, Lote) con su precio.
+   - producto: nombre, categoría, stock mínimo y presentaciones de VENTA (Unidad, Caja, Lote) con su precio.
    - lote: cada entrada de almacén con su costo. Guarda cuántas unidades quedan en almacén
      y cuántas se enviaron a cafetería. Al enviar se toma del lote más viejo primero (FIFO).
    - pendientes: cambios que los dependientes todavía no tienen (precios, envíos, cambios de nombre).
+   - movimientos: registro de todo lo que pasa (entradas, salidas, precios, ajustes, correcciones).
+     La app solo AÑADE movimientos; no hay ninguna pantalla para editarlos o borrarlos.
    - Todo el dinero se guarda en centavos (enteros) para evitar errores de decimales.
 */
 
 const DB = (() => {
   const NOMBRE = 'cafeteria';
-  const VERSION = 1;
+  const VERSION = 2; // v2 añade el almacén "movimientos"; los datos de la v1 se conservan
   const TIPOS = ['Unidad', 'Caja', 'Lote'];
+  const MOTIVOS = ['Conteo físico', 'Rotura', 'Merma', 'Pérdida o robo', 'Vencido', 'Error de registro', 'Otro'];
+  const ALMACENES = ['productos', 'lotes', 'pendientes', 'config', 'movimientos'];
   let _db = null;
+  let _orden = 0;
 
   function abrir() {
     if (_db) return Promise.resolve(_db);
@@ -21,13 +26,21 @@ const DB = (() => {
       const req = indexedDB.open(NOMBRE, VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
-        db.createObjectStore('productos', { keyPath: 'id' });
-        const lotes = db.createObjectStore('lotes', { keyPath: 'id' });
-        lotes.createIndex('porProducto', 'productoId');
-        db.createObjectStore('pendientes', { keyPath: 'id' });
-        db.createObjectStore('config', { keyPath: 'clave' });
+        if (!db.objectStoreNames.contains('productos')) db.createObjectStore('productos', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('lotes')) {
+          const lotes = db.createObjectStore('lotes', { keyPath: 'id' });
+          lotes.createIndex('porProducto', 'productoId');
+        }
+        if (!db.objectStoreNames.contains('pendientes')) db.createObjectStore('pendientes', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('config')) db.createObjectStore('config', { keyPath: 'clave' });
+        if (!db.objectStoreNames.contains('movimientos')) db.createObjectStore('movimientos', { keyPath: 'id' });
       };
-      req.onsuccess = () => { _db = req.result; resolve(_db); };
+      req.onblocked = () => reject(new Error('Hay otra ventana de la app abierta. Ciérrala y vuelve a abrir.'));
+      req.onsuccess = () => {
+        _db = req.result;
+        _db.onversionchange = () => { _db.close(); _db = null; };
+        resolve(_db);
+      };
       req.onerror = () => reject(req.error);
     });
   }
@@ -48,9 +61,20 @@ const DB = (() => {
     : Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 
   const din = c => (c / 100).toFixed(2);
+  const dinU = c => { const s = (c / 100).toFixed(3); return s.endsWith('0') ? s.slice(0, -1) : s; };
   const limpiar = t => String(t == null ? '' : t).trim().replace(/\s+/g, ' ');
   const normN = t => limpiar(t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const presDe = (p, tipo) => p.presentaciones.find(x => x.nombre === tipo);
+  const fechaCorta = t => new Date(t).toLocaleDateString('es');
+  const costoU = l => l.costoTotal / l.unidades;
+
+  /* Anota un movimiento dentro de la transacción que se está haciendo. */
+  function registrar(tx, tipo, p, texto, extra) {
+    tx.objectStore('movimientos').put({
+      id: nuevoId(), fecha: Date.now(), orden: ++_orden, tipo,
+      productoId: p ? p.id : null, producto: p ? p.nombre : null, texto, ...(extra || {})
+    });
+  }
 
   async function todos(nombre) {
     const db = await abrir();
@@ -59,6 +83,10 @@ const DB = (() => {
   const listarProductos = () => todos('productos');
   const listarLotes = () => todos('lotes');
   const listarPendientes = () => todos('pendientes');
+  async function listarMovimientos() {
+    const m = await todos('movimientos');
+    return m.sort((a, b) => b.fecha - a.fecha || (b.orden || 0) - (a.orden || 0));
+  }
 
   async function leerConfig(clave, porDefecto) {
     const db = await abrir();
@@ -82,16 +110,17 @@ const DB = (() => {
   /* ENTRADA AL ALMACÉN.
      Si el producto no existe (se compara el nombre sin mayúsculas ni tildes) se crea aquí.
      Crea un lote con su costo total; el costo por unidad es costoTotal / unidades.
-     No se anota como pendiente: los dependientes se enteran cuando se envía a cafetería. */
-  async function registrarEntrada({ nombre, categoria, tipo, unidadesPor, cantidad, precioCompra }) {
+     stockMinimo (opcional): cantidad de unidades en almacén a partir de la cual se avisa. */
+  async function registrarEntrada({ nombre, categoria, tipo, unidadesPor, cantidad, precioCompra, stockMinimo }) {
     const n = limpiar(nombre);
     if (!n) throw new Error('Falta el nombre del producto.');
     const por = tipo === 'Unidad' ? 1 : unidadesPor;
     validarCantidadYUnidades(tipo, cantidad, por);
     if (!Number.isInteger(precioCompra) || precioCompra < 1) throw new Error('Falta el precio de compra.');
+    if (stockMinimo != null && (!Number.isInteger(stockMinimo) || stockMinimo < 0)) throw new Error('El stock mínimo debe ser un número entero (0 o más).');
 
     const db = await abrir();
-    const tx = db.transaction(['productos', 'lotes'], 'readwrite');
+    const tx = db.transaction(['productos', 'lotes', 'movimientos'], 'readwrite');
     const fin = terminar(tx);
     fin.catch(() => {});
     const prods = tx.objectStore('productos');
@@ -107,10 +136,16 @@ const DB = (() => {
         tipo: 'normal', // reservado: más adelante 'receta' (pizza, café)
         activo: true,
         creado: Date.now(),
+        stockMinimo: 0,
         presentaciones: [{ nombre: 'Unidad', unidades: 1, precioVenta: null }]
       };
     } else if (p.activo === false) {
       p.activo = true;
+    }
+    let notaMinimo = '';
+    if (stockMinimo != null && stockMinimo !== (p.stockMinimo || 0)) {
+      p.stockMinimo = stockMinimo;
+      notaMinimo = stockMinimo > 0 ? ` · aviso de stock mínimo: ${stockMinimo} u` : ' · aviso de stock mínimo quitado';
     }
     if (tipo !== 'Unidad') {
       const pr = presDe(p, tipo);
@@ -133,6 +168,8 @@ const DB = (() => {
       costoTotal: Math.round(cantidad * precioCompra)
     };
     tx.objectStore('lotes').put(lote);
+    registrar(tx, 'entrada', p,
+      `Entrada${nuevo ? ' (producto nuevo)' : ''}: ${cantidad} × ${tipo}${por > 1 ? ` de ${por} u` : ''} de ${p.nombre} · ${unidades} u · costo por unidad ${dinU(costoU(lote))} (total ${din(lote.costoTotal)})${notaMinimo}`);
     await fin;
     return { producto: p, lote, nuevo };
   }
@@ -148,7 +185,7 @@ const DB = (() => {
     const unidades = cantidad * por;
 
     const db = await abrir();
-    const tx = db.transaction(['productos', 'lotes', 'pendientes', 'config'], 'readwrite');
+    const tx = db.transaction(['productos', 'lotes', 'pendientes', 'config', 'movimientos'], 'readwrite');
     const fin = terminar(tx);
     fin.catch(() => {});
     const prods = tx.objectStore('productos');
@@ -168,6 +205,7 @@ const DB = (() => {
     }
 
     let faltan = unidades;
+    let costo = 0;
     for (const l of delProducto) {
       if (faltan <= 0) break;
       const toma = Math.min(l.almacen, faltan);
@@ -175,6 +213,7 @@ const DB = (() => {
         l.almacen -= toma;
         l.cafeteria += toma;
         faltan -= toma;
+        costo += toma * costoU(l);
         lotes.put(l);
       }
     }
@@ -197,21 +236,22 @@ const DB = (() => {
         if (antesUnidades !== por) texto += ` (antes ${antesUnidades} u por ${tipo.toLowerCase()})`;
       }
       pend.put({ id: nuevoId(), tipo: 'precio', texto, fecha: Date.now() });
+      registrar(tx, 'precio', p, texto);
     }
 
-    pend.put({
-      id: nuevoId(),
-      tipo: 'envio',
-      texto: `Enviado a cafetería: ${cantidad} × ${tipo}${por > 1 ? ` de ${por} u` : ''} de ${p.nombre} (${unidades} u)`,
-      fecha: Date.now()
-    });
+    const textoEnvio = `${cantidad} × ${tipo}${por > 1 ? ` de ${por} u` : ''} de ${p.nombre} (${unidades} u)`;
+    pend.put({ id: nuevoId(), tipo: 'envio', texto: `Enviado a cafetería: ${textoEnvio}`, fecha: Date.now() });
+    registrar(tx, 'salida', p, `Salida a cafetería: ${textoEnvio} · precio ${din(precioVenta)} por ${tipo.toLowerCase()} · costo ${din(Math.round(costo))}`);
     await fin;
   }
 
-  /* Cambia nombre, categoría o archiva/reactiva un producto. */
+  /* Cambia nombre, categoría, stock mínimo o archiva/reactiva un producto. */
   async function editarProducto(id, cambios) {
+    if (cambios.stockMinimo !== undefined && (!Number.isInteger(cambios.stockMinimo) || cambios.stockMinimo < 0)) {
+      throw new Error('El stock mínimo debe ser un número entero (0 o más).');
+    }
     const db = await abrir();
-    const tx = db.transaction(['productos', 'pendientes', 'config'], 'readwrite');
+    const tx = db.transaction(['productos', 'pendientes', 'config', 'movimientos'], 'readwrite');
     const fin = terminar(tx);
     fin.catch(() => {});
     const prods = tx.objectStore('productos');
@@ -234,6 +274,7 @@ const DB = (() => {
     }
     if (cambios.categoria !== undefined) nuevo.categoria = cambios.categoria;
     if (cambios.activo !== undefined) nuevo.activo = cambios.activo;
+    if (cambios.stockMinimo !== undefined) nuevo.stockMinimo = cambios.stockMinimo;
 
     const avisos = [];
     if (nuevo.nombre !== p.nombre || nuevo.categoria !== p.categoria) {
@@ -245,11 +286,164 @@ const DB = (() => {
     prods.put(nuevo);
     if (avisos.length) {
       await subirVersion(cfg);
-      for (const [tipo, texto] of avisos) pend.put({ id: nuevoId(), tipo, texto, fecha: Date.now() });
+      for (const [tipo, texto] of avisos) {
+        pend.put({ id: nuevoId(), tipo, texto, fecha: Date.now() });
+        registrar(tx, 'edicion', nuevo, texto);
+      }
+    }
+    if ((nuevo.stockMinimo || 0) !== (p.stockMinimo || 0)) {
+      registrar(tx, 'edicion', nuevo, `Stock mínimo de ${nuevo.nombre}: ${p.stockMinimo || 0} → ${nuevo.stockMinimo || 0} u`);
     }
     await fin;
     return nuevo;
   }
 
-  return { nuevoId, listarProductos, listarLotes, listarPendientes, leerConfig, registrarEntrada, enviarACafeteria, editarProducto };
+  /* AJUSTE DE INVENTARIO (solo almacén).
+     "real" es lo que se contó de verdad. Si falta, se descuenta de los lotes más viejos;
+     si sobra, se crea un lote de ajuste valorado al costo del último lote. Siempre con motivo. */
+  async function ajustarAlmacen({ productoId, real, motivo, nota }) {
+    if (!Number.isInteger(real) || real < 0) throw new Error('La cantidad real debe ser un número entero (0 o más).');
+    if (!MOTIVOS.includes(motivo)) throw new Error('Elige un motivo.');
+    const n = limpiar(nota);
+    if (motivo === 'Otro' && !n) throw new Error('Explica el motivo en la nota.');
+
+    const db = await abrir();
+    const tx = db.transaction(['productos', 'lotes', 'movimientos'], 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    const lotes = tx.objectStore('lotes');
+
+    const p = await pedir(tx.objectStore('productos').get(productoId));
+    if (!p) { tx.abort(); throw new Error('No se encontró el producto.'); }
+    const delProducto = await pedir(lotes.index('porProducto').getAll(productoId));
+    delProducto.sort((a, b) => a.fecha - b.fecha);
+    const actual = delProducto.reduce((s, l) => s + l.almacen, 0);
+    const dif = real - actual;
+    if (dif === 0) { tx.abort(); throw new Error('El conteo coincide con el sistema: no hay nada que ajustar.'); }
+
+    let valor = 0;
+    if (dif < 0) {
+      let faltan = -dif;
+      for (const l of delProducto) {
+        if (faltan <= 0) break;
+        const toma = Math.min(l.almacen, faltan);
+        if (toma > 0) { l.almacen -= toma; faltan -= toma; valor += toma * costoU(l); lotes.put(l); }
+      }
+    } else {
+      const ref = [...delProducto].reverse().find(l => l.presentacion !== 'Ajuste');
+      const lote = {
+        id: nuevoId(), productoId, fecha: Date.now(), presentacion: 'Ajuste', cantidad: dif, unidadesPor: 1,
+        unidades: dif, almacen: dif, cafeteria: 0, costoTotal: Math.round(dif * (ref ? costoU(ref) : 0)), motivo
+      };
+      lotes.put(lote);
+      valor = lote.costoTotal;
+    }
+    valor = Math.round(valor);
+    registrar(tx, 'ajuste', p,
+      `Ajuste de almacén — ${p.nombre}: ${actual} → ${real} u (${dif > 0 ? '+' : ''}${dif}) · ${motivo}${n ? ': ' + n : ''} · ${dif < 0 ? 'pérdida' : 'valor'} al costo ${din(valor)}`,
+      { motivo, diferencia: dif, valor });
+    await fin;
+    return { diferencia: dif, valor };
+  }
+
+  /* Corrige el precio de compra (total) de una entrada ya registrada. */
+  async function corregirCostoLote({ loteId, costoTotal }) {
+    if (!Number.isInteger(costoTotal) || costoTotal < 1) throw new Error('Falta el precio de compra.');
+    const db = await abrir();
+    const tx = db.transaction(['productos', 'lotes', 'movimientos'], 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    const l = await pedir(tx.objectStore('lotes').get(loteId));
+    if (!l) { tx.abort(); throw new Error('No se encontró la entrada.'); }
+    if (l.presentacion === 'Ajuste') { tx.abort(); throw new Error('Los ajustes no se corrigen aquí.'); }
+    if (l.costoTotal === costoTotal) { tx.abort(); throw new Error('Ese ya es el precio registrado.'); }
+    const p = await pedir(tx.objectStore('productos').get(l.productoId));
+    const antes = l.costoTotal;
+    l.costoTotal = costoTotal;
+    tx.objectStore('lotes').put(l);
+    registrar(tx, 'correccion', p,
+      `Precio de compra corregido — ${p ? p.nombre : '?'}: entrada del ${fechaCorta(l.fecha)} (${l.cantidad} × ${l.presentacion}): total ${din(antes)} → ${din(costoTotal)} · costo por unidad ${dinU(antes / l.unidades)} → ${dinU(costoU(l))}`);
+    await fin;
+  }
+
+  /* Anula una entrada que todavía no se ha tocado (nada enviado ni ajustado). */
+  async function anularEntrada(loteId) {
+    const db = await abrir();
+    const tx = db.transaction(['productos', 'lotes', 'movimientos'], 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    const l = await pedir(tx.objectStore('lotes').get(loteId));
+    if (!l) { tx.abort(); throw new Error('No se encontró la entrada.'); }
+    if (l.presentacion === 'Ajuste') { tx.abort(); throw new Error('Un ajuste no se anula: haz otro ajuste.'); }
+    if (l.almacen !== l.unidades || l.cafeteria !== 0) {
+      tx.abort();
+      throw new Error('Esa entrada ya se usó (hay unidades enviadas o ajustadas). Corrige la diferencia con un ajuste de inventario.');
+    }
+    const p = await pedir(tx.objectStore('productos').get(l.productoId));
+    tx.objectStore('lotes').delete(loteId);
+    registrar(tx, 'anulacion', p,
+      `Entrada anulada — ${p ? p.nombre : '?'}: ${l.cantidad} × ${l.presentacion}${l.unidadesPor > 1 ? ` de ${l.unidadesPor} u` : ''} del ${fechaCorta(l.fecha)} (total ${din(l.costoTotal)})`);
+    await fin;
+  }
+
+  /* COPIA DE SEGURIDAD */
+  async function exportarTodo() {
+    const db = await abrir();
+    const tx = db.transaction(ALMACENES);
+    const datos = {};
+    for (const nombre of ALMACENES) datos[nombre] = await pedir(tx.objectStore(nombre).getAll());
+    return { app: 'cafeteria-admin', formato: 1, fecha: Date.now(), datos };
+  }
+
+  async function marcarCopia() {
+    const db = await abrir();
+    const tx = db.transaction(['config'], 'readwrite');
+    const fin = terminar(tx);
+    tx.objectStore('config').put({ clave: 'ultimaCopia', valor: Date.now() });
+    await fin;
+  }
+
+  function validarCopia(copia) {
+    if (!copia || copia.app !== 'cafeteria-admin' || !copia.datos) throw new Error('Este archivo no es una copia de seguridad de la cafetería.');
+    if (copia.formato !== 1) throw new Error('Esta copia es de una versión que esta app no reconoce.');
+    for (const nombre of ALMACENES) {
+      if (!Array.isArray(copia.datos[nombre])) throw new Error(`La copia está incompleta (falta «${nombre}»).`);
+    }
+    for (const p of copia.datos.productos) {
+      if (!p || typeof p.id !== 'string' || typeof p.nombre !== 'string' || !Array.isArray(p.presentaciones)) {
+        throw new Error('La copia tiene productos dañados.');
+      }
+    }
+    for (const l of copia.datos.lotes) {
+      if (!l || typeof l.id !== 'string' || typeof l.productoId !== 'string'
+        || !['almacen', 'cafeteria', 'unidades', 'costoTotal'].every(k => Number.isFinite(l[k]))) {
+        throw new Error('La copia tiene entradas dañadas.');
+      }
+    }
+    return true;
+  }
+
+  /* Reemplaza TODO lo que hay por el contenido de la copia (todo o nada). */
+  async function restaurarTodo(copia) {
+    validarCopia(copia);
+    const db = await abrir();
+    const tx = db.transaction(ALMACENES, 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    for (const nombre of ALMACENES) {
+      const st = tx.objectStore(nombre);
+      st.clear();
+      for (const fila of copia.datos[nombre]) st.put(fila);
+    }
+    registrar(tx, 'restauracion', null,
+      `Copia de seguridad restaurada (copia del ${new Date(copia.fecha).toLocaleString('es')}): ${copia.datos.productos.length} productos, ${copia.datos.lotes.length} entradas`);
+    await fin;
+  }
+
+  return {
+    nuevoId, MOTIVOS,
+    listarProductos, listarLotes, listarPendientes, listarMovimientos, leerConfig,
+    registrarEntrada, enviarACafeteria, editarProducto, ajustarAlmacen, corregirCostoLote, anularEntrada,
+    exportarTodo, marcarCopia, restaurarTodo
+  };
 })();

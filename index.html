@@ -59,6 +59,15 @@
   #aviso { position:fixed; left:50%; transform:translateX(-50%); bottom:84px; background:var(--texto); color:#fff; padding:10px 16px; border-radius:10px; max-width:90%; font-size:14px; opacity:0; pointer-events:none; transition:opacity .2s; z-index:40; text-align:center; }
   #aviso.visible { opacity:1; }
   #aviso.error { background:var(--mal); }
+  .tarjeta.poco { border-color:var(--mal); border-width:2px; }
+  .alerta { color:var(--mal); font-weight:700; font-size:13px; margin-top:4px; }
+  .chip.alerta-chip { border-color:var(--mal); color:var(--mal); font-weight:700; }
+  .chip.alerta-chip.on { background:var(--mal); color:#fff; }
+  .aviso-copia { display:block; width:100%; text-align:left; background:#fff3cd; color:#664d03; margin:6px 0 10px; font-size:14px; }
+  .volver { min-height:38px; padding:8px 14px; margin-bottom:6px; }
+  .lista-simple li.clic { cursor:pointer; }
+  .lista-simple li.clic:active { background:var(--crema); }
+  textarea { display:block; width:100%; margin-top:4px; padding:12px; border:1px solid var(--borde); border-radius:8px; background:#fff; color:var(--texto); font:inherit; }
 </style>
 </head>
 <body>
@@ -66,9 +75,10 @@
 <button id="banner" hidden></button>
 <main id="vista"></main>
 <nav id="menu">
-  <button data-p="catalogo" class="activa">Catálogo</button>
-  <button data-p="entrada">Entrada almacén</button>
-  <button data-p="envio">A cafetería</button>
+  <button data-p="inventario" class="activa">Inventario</button>
+  <button data-p="entrada">Entrada</button>
+  <button data-p="salida">Salida</button>
+  <button data-p="mas">Más</button>
 </nav>
 <div id="panel"></div>
 <div id="aviso"></div>

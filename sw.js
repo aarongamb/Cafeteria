@@ -2,7 +2,7 @@
    Estrategia: muestra enseguida lo guardado y, si hay internet, se actualiza en segundo plano
    (los cambios del código se ven la siguiente vez que se abre la app). */
 
-const CACHE = 'cafeteria-v1';
+const CACHE = 'cafeteria-v2';
 const ARCHIVOS = ['./', './index.html', './app.js', './db.js', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', e => {
