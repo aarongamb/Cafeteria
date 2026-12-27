@@ -47,7 +47,23 @@ function costoUltimaCompra(productoId) {
   return l ? l.costoTotal / l.unidades : null;
 }
 
-const esPoco = (p, st) => p.stockMinimo > 0 && (st[p.id] ? st[p.id].almacen : 0) <= p.stockMinimo;
+/* Stock mínimo en unidades pequeñas. Si se eligió en otro formato (5 cajetillas) se recalcula con lo que trae hoy ese formato. */
+function minimoUnidades(p) {
+  if (p.stockMinimoFormato) {
+    const pr = p.presentaciones.find(x => x.nombre === p.stockMinimoFormato);
+    if (pr) return p.stockMinimoCant * pr.unidades;
+  }
+  return p.stockMinimo || 0;
+}
+function textoMinimo(p) {
+  const u = minimoUnidades(p);
+  if (p.stockMinimoFormato) {
+    const pr = p.presentaciones.find(x => x.nombre === p.stockMinimoFormato);
+    if (pr && pr.unidades > 1) return `${p.stockMinimoCant} ${nombreTipo(p.stockMinimoFormato, p.stockMinimoCant !== 1)} (${u} u)`;
+  }
+  return `${u} u`;
+}
+const esPoco = (p, st) => minimoUnidades(p) > 0 && (st[p.id] ? st[p.id].almacen : 0) <= minimoUnidades(p);
 
 /* ---------- utilidades de pantalla ---------- */
 
@@ -475,7 +491,7 @@ function pintarLista() {
     return `<div class="tarjeta${poco ? ' poco' : ''}" data-id="${esc(p.id)}">
       <div class="fila"><b>${esc(p.nombre)}</b><span class="etiqueta">${esc(p.categoria)}</span></div>
       <div class="precios"><b>En almacén: ${s.almacen} u</b> · En cafetería: ${s.cafeteria} u</div>
-      ${poco ? `<div class="alerta">⚠ Poco stock: el mínimo es ${p.stockMinimo} u</div>` : ''}
+      ${poco ? `<div class="alerta">⚠ Poco stock: el mínimo es ${textoMinimo(p)}</div>` : ''}
       <div class="stock">${precios}</div>
     </div>`;
   }).join('');
@@ -491,7 +507,7 @@ function verProducto(id) {
     <h2>${esc(p.nombre)}</h2>
     <p class="nota">${esc(p.categoria)}</p>
     <p><b>En almacén: ${s.almacen} u</b> · En cafetería: ${s.cafeteria} u</p>
-    <p class="nota">Aviso de stock mínimo: ${p.stockMinimo > 0 ? `${p.stockMinimo} u o menos en almacén` : 'sin aviso'}<br>Precios de venta: ${textoPrecios(p) || 'sin precio todavía (se fija al enviar a cafetería)'}</p>
+    <p class="nota">Aviso de stock mínimo: ${minimoUnidades(p) > 0 ? `${textoMinimo(p)} o menos en almacén` : 'sin aviso'}<br>Precios de venta: ${textoPrecios(p) || 'sin precio todavía (se fija al enviar a cafetería)'}</p>
     <h2 style="font-size:16px">Entradas (lotes)</h2>
     ${lotes.length ? `<p class="nota">Toca una entrada para corregir su precio o anularla.</p><ul class="lista-simple">${lotes.map(l => {
       const por = l.unidadesPor || (l.cantidad ? l.unidades / l.cantidad : 1);
@@ -534,7 +550,11 @@ function formEditar(id) {
     <h2>Editar producto</h2>
     <label>Nombre<input id="x-nom" value="${esc(p.nombre)}" autocomplete="off"></label>
     <div class="campo"><span>Categoría</span>${selector('x-cat', { titulo: 'Categoría', opciones: cats, valor: p.categoria })}</div>
-    <label>Avisar cuando en almacén queden esta cantidad de unidades o menos (0 = sin aviso)<input id="x-min" inputmode="numeric" value="${p.stockMinimo || 0}" autocomplete="off"></label>
+    <p style="margin-bottom:0">Avisar cuando en almacén queden esta cantidad o menos (0 = sin aviso)</p>
+    <div class="doble">
+      <label><span>Cantidad</span><input id="x-min" inputmode="numeric" value="${p.stockMinimoFormato ? p.stockMinimoCant : (p.stockMinimo || 0)}" autocomplete="off"></label>
+      <div class="campo"><span>En</span>${selector('x-minf', { titulo: 'Avisar en…', opciones: ordenFormatos(p).map(x => x.nombre), valor: p.stockMinimoFormato && p.presentaciones.some(x => x.nombre === p.stockMinimoFormato) ? p.stockMinimoFormato : (p.presentaciones.find(x => x.unidades === 1) || p.presentaciones[0]).nombre })}</div>
+    </div>
     <p class="nota">Si cambias el nombre o la categoría, queda anotado como cambio pendiente de sincronizar. El stock mínimo es solo tuyo: no se sincroniza.</p>
     <div class="acciones">
       <button class="sec" id="x-cancel">Cancelar</button>
@@ -546,7 +566,9 @@ function formEditar(id) {
     const min = aEnteroCero($('#x-min').value);
     if (min === null) return aviso('El stock mínimo debe ser un número entero (0 si no quieres aviso).', true);
     try {
-      await DB.editarProducto(id, { nombre: $('#x-nom').value, categoria: valorSel('x-cat'), stockMinimo: min });
+      const fm = valorSel('x-minf');
+      const pr = p.presentaciones.find(x => x.nombre === fm);
+      await DB.editarProducto(id, { nombre: $('#x-nom').value, categoria: valorSel('x-cat'), stockMinimo: pr ? min * pr.unidades : min, minimoFormato: fm, minimoCant: min });
       cerrarPanel();
       aviso('Cambios guardados');
       await recargar();
@@ -694,7 +716,11 @@ function vistaEntrada() {
         <label><span>¿Cuántos?</span><input id="e-p3" inputmode="numeric" placeholder="Ej: 20" autocomplete="off"></label>
       </div>
     </div>
-    <label>Avisar cuando en almacén queden esta cantidad de unidades o menos (opcional, 0 = sin aviso)<input id="e-min" inputmode="numeric" placeholder="Ej: 24" autocomplete="off"></label>
+    <p style="margin-bottom:0">Avisar cuando en almacén queden esta cantidad o menos (opcional, 0 = sin aviso)</p>
+    <div class="doble">
+      <label><span>Cantidad</span><input id="e-min" inputmode="numeric" placeholder="Ej: 5" autocomplete="off"></label>
+      <div class="campo"><span>En</span>${selector('e-minf', { titulo: 'Avisar en…', opciones: () => leerCadena().nombres, vacio: 'Elegir…' })}</div>
+    </div>
     <div id="e-info" class="info"></div>
     <div id="e-precios"></div>
     <button class="primario grande" id="e-ok">Registrar entrada</button>`;
@@ -706,6 +732,8 @@ function vistaEntrada() {
   });
 
   let ultProd = null;
+  let minGuardado = null;
+  let minManual = false; // ¿el administrador eligió el formato del aviso a mano?
   const productoActual = () => {
     const q = norm($('#e-nom').value);
     return q ? estado.productos.find(p => norm(p.nombre) === q) : undefined;
@@ -741,7 +769,10 @@ function vistaEntrada() {
     const idProd = p ? p.id : '';
     if (idProd !== ultProd) {
       ultProd = idProd;
-      $('#e-min').value = p && p.stockMinimo ? String(p.stockMinimo) : '';
+      minManual = false;
+      ponerSel('e-minf', '');
+      minGuardado = p && minimoUnidades(p) > 0 ? { cant: p.stockMinimoFormato ? p.stockMinimoCant : p.stockMinimo, formato: p.stockMinimoFormato || ((p.presentaciones.find(x => x.unidades === 1) || {}).nombre || '') } : null;
+      $('#e-min').value = minGuardado ? String(minGuardado.cant) : '';
       const u = cadenaUltima(p);
       ponerSel('e-f1', u ? u.f1 : '');
       ponerSel('e-f2', u ? u.f2 : ''); $('#e-p2').value = u ? u.p2 : '';
@@ -751,6 +782,11 @@ function vistaEntrada() {
     }
 
     const c = leerCadena();
+    // formato del aviso: debe ser uno de los de la cadena; por defecto el guardado, o el segundo (cajetilla, botella…) o el primero
+    if (!minManual || !c.nombres.includes(valorSel('e-minf'))) {
+      const g = minGuardado && c.nombres.find(n => norm(n) === norm(minGuardado.formato));
+      ponerSel('e-minf', g || c.nombres[1] || c.nombres[0] || '');
+    }
     $('#e-catwrap').hidden = !(nombre && !p);
     $('#e-n2w').hidden = !c.f1;
     $('#e-n3w').hidden = !(c.f1 && valorSel('e-f2'));
@@ -803,7 +839,7 @@ function vistaEntrada() {
   ['#e-cant', '#e-precio'].forEach(s => $(s).addEventListener('input', () => refrescar(true)));
   ['#e-p2', '#e-p3'].forEach(s => $(s).addEventListener('input', () => refrescar()));
   ['#e-f1', '#e-f2', '#e-f3'].forEach(s => $(s).addEventListener('change', () => refrescar()));
-  $('#e-min').addEventListener('input', () => {});
+  $('#e-minf').addEventListener('change', () => { minManual = true; });
   bloque.alCambiar(() => refrescar(true));
   refrescar();
 
@@ -820,14 +856,20 @@ function vistaEntrada() {
     if (!precio) return aviso('Falta el precio de compra (mayor que 0, con máximo 2 decimales).', true);
     const minTxt = $('#e-min').value.trim();
     let min = null;
+    let minF = null;
     if (minTxt !== '') {
-      min = aEnteroCero(minTxt);
-      if (min === null) return aviso('El aviso de stock mínimo debe ser un número entero (0 si no quieres aviso).', true);
+      const cantMin = aEnteroCero(minTxt);
+      if (cantMin === null) return aviso('El aviso de stock mínimo debe ser un número entero (0 si no quieres aviso).', true);
+      minF = valorSel('e-minf');
+      const i = c.nombres.indexOf(minF);
+      if (cantMin > 0 && (i < 0 || !c.unidades[i])) return aviso('Elige en qué formato quieres el aviso de stock mínimo (y completa los números del empaque).', true);
+      min = cantMin > 0 ? cantMin * c.unidades[i] : 0;
+      minF = { formato: minF, cant: cantMin };
     }
     const p = productoActual();
     const v = bloque.leer();
     const datos = {
-      nombre, categoria: valorSel('e-cat'), formato: c.f1, niveles: c.niveles, cantidad: cant, precioCompra: precio, stockMinimo: min
+      nombre, categoria: valorSel('e-cat'), formato: c.f1, niveles: c.niveles, cantidad: cant, precioCompra: precio, stockMinimo: min, minimoFormato: minF ? minF.formato : null, minimoCant: minF ? minF.cant : null
     };
     if (v.hayPrecio || (p && bloque.huboCambios())) { datos.precios = v.precios; datos.ref = v.ref; datos.refPrecio = v.refPrecio; datos.manuales = v.manuales; }
     if (!p && !v.hayPrecio) delete datos.precios;

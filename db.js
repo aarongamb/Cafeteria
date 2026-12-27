@@ -229,6 +229,13 @@ const DB = (() => {
     }
   }
 
+  /* El stock mínimo se guarda siempre en unidades pequeñas (stockMinimo), y además, si el administrador
+     lo eligió en otro formato (ej: 5 cajetillas), cuál era (stockMinimoFormato / stockMinimoCant) para mostrarlo así. */
+  function fijarMinimoFormato(p, formato, cant) {
+    if (formato && Number.isInteger(cant) && cant > 0 && (p.stockMinimo || 0) > 0) { p.stockMinimoFormato = formato; p.stockMinimoCant = cant; }
+    else { delete p.stockMinimoFormato; delete p.stockMinimoCant; }
+  }
+
   function validarCantidad(cantidad) {
     if (!Number.isInteger(cantidad) || cantidad < 1) throw new Error('La cantidad debe ser un número entero mayor que 0.');
   }
@@ -239,7 +246,7 @@ const DB = (() => {
      Crea un lote con su costo total; el costo por unidad es costoTotal / unidades.
      stockMinimo (opcional): unidades en almacén a partir de las cuales se avisa.
      precios / ref / manuales (opcionales): precios de venta de los formatos, ya calculados por la pantalla. */
-  async function registrarEntrada({ nombre, categoria, formato, tipo, niveles, unidadesPor, cantidad, precioCompra, stockMinimo, precios, ref, refPrecio, manuales }) {
+  async function registrarEntrada({ nombre, categoria, formato, tipo, niveles, unidadesPor, cantidad, precioCompra, stockMinimo, minimoFormato, minimoCant, precios, ref, refPrecio, manuales }) {
     const n = limpiar(nombre);
     if (!n) throw new Error('Falta el nombre del producto.');
     const cadena = armarCadena({ formato, tipo, niveles, unidadesPor });
@@ -276,6 +283,10 @@ const DB = (() => {
     if (stockMinimo != null && stockMinimo !== (p.stockMinimo || 0)) {
       p.stockMinimo = stockMinimo;
       notaMinimo = stockMinimo > 0 ? ` · aviso de stock mínimo: ${stockMinimo} u` : ' · aviso de stock mínimo quitado';
+    }
+    if (stockMinimo != null) {
+      fijarMinimoFormato(p, limpiar(minimoFormato), minimoCant);
+      if (p.stockMinimoFormato && notaMinimo) notaMinimo = ` · aviso de stock mínimo: ${p.stockMinimoCant} × ${p.stockMinimoFormato.toLowerCase()} (${stockMinimo} u)`;
     }
     let notas;
     try { notas = aplicarCadena(p, cadena); } catch (e) { tx.abort(); throw e; }
@@ -406,7 +417,10 @@ const DB = (() => {
     }
     if (cambios.categoria !== undefined) nuevo.categoria = cambios.categoria;
     if (cambios.activo !== undefined) nuevo.activo = cambios.activo;
-    if (cambios.stockMinimo !== undefined) nuevo.stockMinimo = cambios.stockMinimo;
+    if (cambios.stockMinimo !== undefined) {
+      nuevo.stockMinimo = cambios.stockMinimo;
+      fijarMinimoFormato(nuevo, limpiar(cambios.minimoFormato), cambios.minimoCant);
+    }
 
     const avisos = [];
     if (nuevo.nombre !== p.nombre || nuevo.categoria !== p.categoria) {
@@ -423,8 +437,9 @@ const DB = (() => {
         registrar(tx, 'edicion', nuevo, texto);
       }
     }
-    if ((nuevo.stockMinimo || 0) !== (p.stockMinimo || 0)) {
-      registrar(tx, 'edicion', nuevo, `Stock mínimo de ${nuevo.nombre}: ${p.stockMinimo || 0} → ${nuevo.stockMinimo || 0} u`);
+    if ((nuevo.stockMinimo || 0) !== (p.stockMinimo || 0) || nuevo.stockMinimoFormato !== p.stockMinimoFormato || nuevo.stockMinimoCant !== p.stockMinimoCant) {
+      const f = x => (x.stockMinimoFormato ? ` (${x.stockMinimoCant} × ${x.stockMinimoFormato.toLowerCase()})` : '');
+      registrar(tx, 'edicion', nuevo, `Stock mínimo de ${nuevo.nombre}: ${p.stockMinimo || 0} u${f(p)} → ${nuevo.stockMinimo || 0} u${f(nuevo)}`);
     }
     await fin;
     return nuevo;
