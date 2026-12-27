@@ -68,10 +68,22 @@
   .lista-simple li.clic { cursor:pointer; }
   .lista-simple li.clic:active { background:var(--crema); }
   textarea { display:block; width:100%; margin-top:4px; padding:12px; border:1px solid var(--borde); border-radius:8px; background:#fff; color:var(--texto); font:inherit; }
+  header { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  header button { min-height:34px; padding:6px 12px; background:rgba(255,255,255,.15); color:#fff; font-size:13px; font-weight:400; }
+  #titulo { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #bloqueo { position:fixed; inset:0; z-index:30; background:var(--crema); display:flex; align-items:flex-start; justify-content:center; overflow:auto; padding:24px 16px; }
+  #bloqueo[hidden] { display:none; }
+  .bloqueo-caja { width:100%; max-width:420px; background:#fff; border:1px solid var(--borde); border-radius:12px; padding:20px; margin-top:6vh; }
+  .codigo { font-size:18px; letter-spacing:2px; margin:6px 0; }
+  .codigo-rec { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:22px; font-weight:700; letter-spacing:2px; text-align:center; background:var(--crema); border:2px dashed var(--acento); border-radius:10px; padding:14px 8px; margin:12px 0; word-break:break-all; }
+  .tarjeta.inactivo { opacity:.6; }
+  .enlace { background:none; color:var(--acento); text-decoration:underline; min-height:0; padding:12px 0 0; width:100%; }
+  .casilla { display:flex; gap:10px; align-items:flex-start; font-size:15px; color:var(--texto); }
+  .casilla input { width:auto; margin:3px 0 0; flex:none; }
 </style>
 </head>
 <body>
-<header>☕ Cafetería</header>
+<header><span id="titulo">☕ Cafetería</span><button id="btn-bloquear" title="Bloquear la app">Bloquear</button></header>
 <button id="banner" hidden></button>
 <main id="vista"></main>
 <nav id="menu">
@@ -81,8 +93,10 @@
   <button data-p="mas">Más</button>
 </nav>
 <div id="panel"></div>
+<div id="bloqueo" hidden></div>
 <div id="aviso"></div>
 <script src="db.js"></script>
+<script src="seguridad.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

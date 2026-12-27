@@ -8,15 +8,18 @@
    - pendientes: cambios que los dependientes todavía no tienen (precios, envíos, cambios de nombre).
    - movimientos: registro de todo lo que pasa (entradas, salidas, precios, ajustes, correcciones).
      La app solo AÑADE movimientos; no hay ninguna pantalla para editarlos o borrarlos.
+   - dependientes: nombre y código de cada uno. Al eliminar uno NO se borra su registro: queda marcado
+     como eliminado, para que sus ventas y cierres futuros sigan teniendo dueño.
    - Todo el dinero se guarda en centavos (enteros) para evitar errores de decimales.
 */
 
 const DB = (() => {
   const NOMBRE = 'cafeteria';
-  const VERSION = 2; // v2 añade el almacén "movimientos"; los datos de la v1 se conservan
+  const VERSION = 3; // v2 añadió "movimientos" y v3 añade "dependientes"; los datos anteriores se conservan
   const TIPOS = ['Unidad', 'Caja', 'Lote'];
   const MOTIVOS = ['Conteo físico', 'Rotura', 'Merma', 'Pérdida o robo', 'Vencido', 'Error de registro', 'Otro'];
-  const ALMACENES = ['productos', 'lotes', 'pendientes', 'config', 'movimientos'];
+  const ALMACENES = ['productos', 'lotes', 'pendientes', 'config', 'movimientos', 'dependientes'];
+  const OBLIGATORIOS = ['productos', 'lotes', 'pendientes', 'config', 'movimientos']; // 'dependientes' es opcional en copias antiguas
   let _db = null;
   let _orden = 0;
 
@@ -34,6 +37,7 @@ const DB = (() => {
         if (!db.objectStoreNames.contains('pendientes')) db.createObjectStore('pendientes', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('config')) db.createObjectStore('config', { keyPath: 'clave' });
         if (!db.objectStoreNames.contains('movimientos')) db.createObjectStore('movimientos', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('dependientes')) db.createObjectStore('dependientes', { keyPath: 'id' });
       };
       req.onblocked = () => reject(new Error('Hay otra ventana de la app abierta. Ciérrala y vuelve a abrir.'));
       req.onsuccess = () => {
@@ -92,6 +96,23 @@ const DB = (() => {
     const db = await abrir();
     const r = await pedir(db.transaction('config').objectStore('config').get(clave));
     return r ? r.valor : porDefecto;
+  }
+
+  async function guardarConfig(clave, valor) {
+    const db = await abrir();
+    const tx = db.transaction(['config'], 'readwrite');
+    const fin = terminar(tx);
+    tx.objectStore('config').put({ clave, valor });
+    await fin;
+  }
+
+  /* Anota un movimiento suelto en el registro (por ejemplo, cambios de seguridad). */
+  async function anotar(tipo, texto) {
+    const db = await abrir();
+    const tx = db.transaction(['movimientos'], 'readwrite');
+    const fin = terminar(tx);
+    registrar(tx, tipo, null, texto);
+    await fin;
   }
 
   async function subirVersion(cfg) {
@@ -386,12 +407,119 @@ const DB = (() => {
     await fin;
   }
 
+  /* NOMBRE DEL ESTABLECIMIENTO (viaja a la tablet de los dependientes al sincronizar). */
+  async function guardarEstablecimiento(nombre) {
+    const n = limpiar(nombre);
+    if (!n) throw new Error('Escribe el nombre del establecimiento.');
+    if (n.length > 60) throw new Error('El nombre es demasiado largo (máximo 60 letras).');
+    const db = await abrir();
+    const tx = db.transaction(['config', 'pendientes', 'movimientos'], 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    const cfg = tx.objectStore('config');
+    const reg = await pedir(cfg.get('establecimiento'));
+    const antes = reg ? reg.valor : null;
+    if (antes !== n) {
+      cfg.put({ clave: 'establecimiento', valor: n });
+      await subirVersion(cfg);
+      const texto = antes ? `Nombre del establecimiento: ${antes} → ${n}` : `Nombre del establecimiento: ${n}`;
+      tx.objectStore('pendientes').put({ id: nuevoId(), tipo: 'establecimiento', texto, fecha: Date.now() });
+      registrar(tx, 'ajustes', null, texto);
+    }
+    await fin;
+    return n;
+  }
+
+  /* DEPENDIENTES. Cada uno tiene nombre y un código de 6 números (visible para el administrador).
+     Eliminar = marcar como eliminado: el registro se conserva para su historial de ventas. */
+  const CODIGO_OK = /^\d{6}$/;
+  const listarDependientes = () => todos('dependientes');
+
+  async function cambioDependiente(tx, d, textos) {
+    if (!textos.length) return;
+    await subirVersion(tx.objectStore('config'));
+    for (const t of textos) {
+      tx.objectStore('pendientes').put({ id: nuevoId(), tipo: 'dependiente', texto: t, fecha: Date.now() });
+      registrar(tx, 'dependiente', null, t, { dependienteId: d.id }); // el código nunca se escribe en el registro
+    }
+  }
+
+  async function guardarDependiente({ id, nombre, codigo }) {
+    const n = limpiar(nombre);
+    const c = String(codigo == null ? '' : codigo).trim();
+    const db = await abrir();
+    const tx = db.transaction(['dependientes', 'pendientes', 'config', 'movimientos'], 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    const st = tx.objectStore('dependientes');
+    const todosD = await pedir(st.getAll());
+    const vivos = todosD.filter(d => !d.eliminado && d.id !== id);
+    let error = null;
+    if (!n) error = 'Falta el nombre del dependiente.';
+    else if (!CODIGO_OK.test(c)) error = 'El código debe tener exactamente 6 números.';
+    else if (vivos.some(d => normN(d.nombre) === normN(n))) error = 'Ya hay un dependiente con ese nombre.';
+    else if (vivos.some(d => d.codigo === c)) error = 'Ese código ya lo usa otro dependiente. Elige otro.';
+    const previo = id ? todosD.find(d => d.id === id) : null;
+    if (!error && id && (!previo || previo.eliminado)) error = 'No se encontró el dependiente.';
+    if (error) { tx.abort(); throw new Error(error); }
+
+    const d = previo
+      ? { ...previo, nombre: n, codigo: c }
+      : { id: nuevoId(), nombre: n, codigo: c, activo: true, eliminado: false, creado: Date.now() };
+    st.put(d);
+    const textos = [];
+    if (!previo) textos.push(`Dependiente nuevo: ${n}`);
+    else {
+      if (previo.nombre !== n) textos.push(`Dependiente renombrado: ${previo.nombre} → ${n}`);
+      if (previo.codigo !== c) textos.push(`Código de ${n} cambiado`);
+    }
+    await cambioDependiente(tx, d, textos);
+    await fin;
+    return d;
+  }
+
+  async function cambiarEstadoDependiente(id, activo) {
+    const db = await abrir();
+    const tx = db.transaction(['dependientes', 'pendientes', 'config', 'movimientos'], 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    const st = tx.objectStore('dependientes');
+    const d = await pedir(st.get(id));
+    if (!d || d.eliminado) { tx.abort(); throw new Error('No se encontró el dependiente.'); }
+    if (!!d.activo !== !!activo) {
+      d.activo = !!activo;
+      st.put(d);
+      await cambioDependiente(tx, d, [`Dependiente ${activo ? 'activado' : 'desactivado'}: ${d.nombre}`]);
+    }
+    await fin;
+    return d;
+  }
+
+  async function eliminarDependiente(id) {
+    const db = await abrir();
+    const tx = db.transaction(['dependientes', 'pendientes', 'config', 'movimientos'], 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    const st = tx.objectStore('dependientes');
+    const d = await pedir(st.get(id));
+    if (!d || d.eliminado) { tx.abort(); throw new Error('No se encontró el dependiente.'); }
+    d.eliminado = true;
+    d.activo = false;
+    d.fechaEliminado = Date.now();
+    st.put(d);
+    await cambioDependiente(tx, d, [`Dependiente eliminado: ${d.nombre} (su historial se conserva)`]);
+    await fin;
+    return d;
+  }
+
   /* COPIA DE SEGURIDAD */
   async function exportarTodo() {
     const db = await abrir();
     const tx = db.transaction(ALMACENES);
     const datos = {};
     for (const nombre of ALMACENES) datos[nombre] = await pedir(tx.objectStore(nombre).getAll());
+    // La contraseña y el código de recuperación NO van en la copia: son de este dispositivo.
+    datos.config = datos.config.filter(f => f.clave !== 'seguridad');
     return { app: 'cafeteria-admin', formato: 1, fecha: Date.now(), datos };
   }
 
@@ -406,8 +534,14 @@ const DB = (() => {
   function validarCopia(copia) {
     if (!copia || copia.app !== 'cafeteria-admin' || !copia.datos) throw new Error('Este archivo no es una copia de seguridad de la cafetería.');
     if (copia.formato !== 1) throw new Error('Esta copia es de una versión que esta app no reconoce.');
-    for (const nombre of ALMACENES) {
+    for (const nombre of OBLIGATORIOS) {
       if (!Array.isArray(copia.datos[nombre])) throw new Error(`La copia está incompleta (falta «${nombre}»).`);
+    }
+    if (copia.datos.dependientes !== undefined && !Array.isArray(copia.datos.dependientes)) {
+      throw new Error('La copia tiene dependientes dañados.');
+    }
+    for (const d of copia.datos.dependientes || []) {
+      if (!d || typeof d.id !== 'string' || typeof d.nombre !== 'string') throw new Error('La copia tiene dependientes dañados.');
     }
     for (const p of copia.datos.productos) {
       if (!p || typeof p.id !== 'string' || typeof p.nombre !== 'string' || !Array.isArray(p.presentaciones)) {
@@ -430,19 +564,26 @@ const DB = (() => {
     const tx = db.transaction(ALMACENES, 'readwrite');
     const fin = terminar(tx);
     fin.catch(() => {});
+    // La contraseña de este dispositivo se conserva: una copia nunca la cambia ni la quita.
+    const seguridad = await pedir(tx.objectStore('config').get('seguridad'));
     for (const nombre of ALMACENES) {
       const st = tx.objectStore(nombre);
       st.clear();
-      for (const fila of copia.datos[nombre]) st.put(fila);
+      for (const fila of copia.datos[nombre] || []) {
+        if (nombre === 'config' && fila.clave === 'seguridad') continue;
+        st.put(fila);
+      }
     }
+    if (seguridad) tx.objectStore('config').put(seguridad);
     registrar(tx, 'restauracion', null,
-      `Copia de seguridad restaurada (copia del ${new Date(copia.fecha).toLocaleString('es')}): ${copia.datos.productos.length} productos, ${copia.datos.lotes.length} entradas`);
+      `Copia de seguridad restaurada (copia del ${new Date(copia.fecha).toLocaleString('es')}): ${copia.datos.productos.length} productos, ${copia.datos.lotes.length} entradas, ${(copia.datos.dependientes || []).length} dependientes`);
     await fin;
   }
 
   return {
     nuevoId, MOTIVOS,
-    listarProductos, listarLotes, listarPendientes, listarMovimientos, leerConfig,
+    listarProductos, listarLotes, listarPendientes, listarMovimientos, listarDependientes, leerConfig, guardarConfig, anotar,
+    guardarEstablecimiento, guardarDependiente, cambiarEstadoDependiente, eliminarDependiente,
     registrarEntrada, enviarACafeteria, editarProducto, ajustarAlmacen, corregirCostoLote, anularEntrada,
     exportarTodo, marcarCopia, restaurarTodo
   };

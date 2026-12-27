@@ -1,5 +1,6 @@
 /* app.js — Pantallas del administrador:
-   Inventario, Entrada al almacén, Salida a cafetería y Más (registro y copia de seguridad). */
+   Inventario, Entrada al almacén, Salida a cafetería y Más (dependientes, ajustes, registro y copia de seguridad).
+   Todo queda detrás de la contraseña (ver seguridad.js). */
 
 const CATEGORIAS = ['Bebidas', 'Comestibles', 'Cigarros y tabacos', 'Higiene', 'Cocina', 'Otros'];
 const TIPOS = ['Unidad', 'Caja', 'Lote'];
@@ -20,7 +21,7 @@ const fechaCorta = t => new Date(t).toLocaleDateString('es');
 const fechaHora = t => new Date(t).toLocaleString('es');
 
 const estado = {
-  productos: [], lotes: [], pendientes: [], version: 0, ultimaCopia: null,
+  productos: [], lotes: [], pendientes: [], dependientes: [], establecimiento: 'Cafetería', desbloqueada: false, verElim: false, version: 0, ultimaCopia: null,
   pestana: 'inventario', sub: '', busqueda: '', categoria: 'Todas', filtroReg: '', limiteReg: 100
 };
 
@@ -105,15 +106,22 @@ function mapaStock() {
 }
 
 async function recargar() {
-  const [productos, lotes, pendientes, version, ultimaCopia] = await Promise.all([
-    DB.listarProductos(), DB.listarLotes(), DB.listarPendientes(),
-    DB.leerConfig('versionCatalogo', 0), DB.leerConfig('ultimaCopia', null)
+  const [productos, lotes, pendientes, dependientes, version, ultimaCopia, establecimiento] = await Promise.all([
+    DB.listarProductos(), DB.listarLotes(), DB.listarPendientes(), DB.listarDependientes(),
+    DB.leerConfig('versionCatalogo', 0), DB.leerConfig('ultimaCopia', null), DB.leerConfig('establecimiento', 'Cafetería')
   ]);
-  Object.assign(estado, { productos, lotes, pendientes, version, ultimaCopia });
+  Object.assign(estado, { productos, lotes, pendientes, dependientes, version, ultimaCopia, establecimiento });
   pintar();
 }
 
+function pintarTitulo() {
+  $('#titulo').textContent = '☕ ' + estado.establecimiento;
+  document.title = estado.establecimiento;
+}
+
 function pintar() {
+  if (!estado.desbloqueada) return;
+  pintarTitulo();
   pintarBanner();
   pintarMenu();
   if (estado.pestana === 'inventario') vistaInventario();
@@ -602,20 +610,174 @@ function vistaSalida() {
   };
 }
 
-/* ---------- más: registro y copia de seguridad ---------- */
+/* ---------- más: dependientes, ajustes, registro y copia de seguridad ---------- */
 
 function vistaMas() {
+  if (estado.sub === 'dependientes') return vistaDependientes();
+  if (estado.sub === 'ajustes') return vistaAjustes();
   if (estado.sub === 'registro') return vistaRegistro();
   if (estado.sub === 'copia') return vistaCopia();
+  const vivos = estado.dependientes.filter(d => !d.eliminado);
+  const activos = vivos.filter(d => d.activo).length;
   $('#vista').innerHTML = `
     <h2>Más opciones</h2>
+    <div class="tarjeta" id="m-deps"><b>Dependientes</b><div class="stock">${vivos.length ? `${activos} activo${activos === 1 ? '' : 's'} de ${vivos.length} · nombres y códigos` : 'Todavía no hay dependientes'}</div></div>
+    <div class="tarjeta" id="m-ajustes"><b>Ajustes</b><div class="stock">Nombre del establecimiento y contraseña del administrador</div></div>
     <div class="tarjeta" id="m-registro"><b>Registro de movimientos</b><div class="stock">Todo lo que entra, sale, se ajusta, se corrige o cambia de precio, con fecha.</div></div>
     <div class="tarjeta" id="m-copia"><b>Copia de seguridad</b><div class="stock">Última copia: ${estado.ultimaCopia ? esc(fechaHora(estado.ultimaCopia)) : 'ninguna todavía'}</div></div>`;
+  $('#m-deps').onclick = () => { estado.sub = 'dependientes'; pintar(); };
+  $('#m-ajustes').onclick = () => { estado.sub = 'ajustes'; pintar(); };
   $('#m-registro').onclick = () => { estado.sub = 'registro'; estado.limiteReg = 100; pintar(); };
   $('#m-copia').onclick = () => { estado.sub = 'copia'; pintar(); };
 }
 
 function volverAMas() { estado.sub = ''; pintar(); window.scrollTo(0, 0); }
+
+/* ---------- dependientes ---------- */
+
+function codigoAleatorio() {
+  const usados = new Set(estado.dependientes.filter(d => !d.eliminado).map(d => d.codigo));
+  for (let i = 0; i < 500; i++) {
+    const c = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
+    if (!usados.has(c)) return c;
+  }
+  return '';
+}
+
+function vistaDependientes() {
+  const vivos = estado.dependientes.filter(d => !d.eliminado).sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+  const elim = estado.dependientes.filter(d => d.eliminado).sort((a, b) => (b.fechaEliminado || 0) - (a.fechaEliminado || 0));
+  $('#vista').innerHTML = `
+    <button class="sec volver" id="d-volver">← Más</button>
+    <h2>Dependientes</h2>
+    <p class="nota">Cada dependiente entra con su nombre y su código de 6 números, y con ese mismo código firma el cambio de turno. Los cambios llegan a la tablet de los dependientes en la próxima sincronización. Si eliminas a un dependiente, sus ventas ya registradas se conservan.</p>
+    <button class="primario grande" id="d-nuevo">+ Nuevo dependiente</button>
+    ${vivos.length ? vivos.map(d => `
+      <div class="tarjeta${d.activo ? '' : ' inactivo'}">
+        <b>${esc(d.nombre)}</b> <span class="nota">${d.activo ? '· Activo' : '· Desactivado'}</span>
+        <div class="codigo">Código: <b>${esc(d.codigo)}</b></div>
+        <div class="acciones">
+          <button class="sec" data-editar="${esc(d.id)}">Editar</button>
+          <button class="sec" data-estado="${esc(d.id)}">${d.activo ? 'Desactivar' : 'Activar'}</button>
+        </div>
+      </div>`).join('') : '<p class="vacio">Todavía no hay dependientes. Crea el primero.</p>'}
+    ${elim.length ? `<button class="enlace" id="d-elim">${estado.verElim ? 'Ocultar' : 'Ver'} eliminados (${elim.length})</button>` : ''}
+    ${estado.verElim ? `<ul class="lista-simple">${elim.map(d => `<li>${esc(d.nombre)}<small>Eliminado el ${esc(d.fechaEliminado ? fechaCorta(d.fechaEliminado) : '—')} · sus ventas se conservan</small></li>`).join('')}</ul>` : ''}`;
+  $('#d-volver').onclick = volverAMas;
+  $('#d-nuevo').onclick = () => formDependiente(null);
+  $$('[data-editar]').forEach(b => { b.onclick = () => formDependiente(b.dataset.editar); });
+  $$('[data-estado]').forEach(b => {
+    b.onclick = async () => {
+      const d = estado.dependientes.find(x => x.id === b.dataset.estado);
+      if (!d) return;
+      try {
+        await DB.cambiarEstadoDependiente(d.id, !d.activo);
+        aviso(d.activo ? 'Desactivado: ya no podrá entrar' : 'Activado');
+        await recargar();
+      } catch (e) { aviso(e.message || 'No se pudo cambiar.', true); }
+    };
+  });
+  const e = $('#d-elim');
+  if (e) e.onclick = () => { estado.verElim = !estado.verElim; pintar(); };
+}
+
+function formDependiente(id) {
+  const d = id ? estado.dependientes.find(x => x.id === id && !x.eliminado) : null;
+  if (id && !d) return;
+  abrirPanel(`
+    <h2>${d ? 'Editar dependiente' : 'Nuevo dependiente'}</h2>
+    <label>Nombre<input id="d-nombre" value="${esc(d ? d.nombre : '')}" maxlength="40" autocomplete="off"></label>
+    <label>Código (6 números)<input id="d-codigo" inputmode="numeric" maxlength="6" value="${esc(d ? d.codigo : codigoAleatorio())}" autocomplete="off"></label>
+    <button class="sec" id="d-gen">Generar otro código</button>
+    <p class="nota">El código es secreto: con él entra y firma. No lo pongas fácil (nada de 123456). Los cambios llegan a su tablet en la próxima sincronización.</p>
+    <div class="acciones"><button class="sec" id="d-cancelar">Cancelar</button><button class="primario" id="d-guardar">Guardar</button></div>
+    ${d ? '<button class="peligro grande" id="d-eliminar" style="margin-top:18px">Eliminar dependiente</button>' : ''}`);
+  const cod = $('#d-codigo');
+  cod.oninput = () => { cod.value = cod.value.replace(/\D/g, '').slice(0, 6); };
+  $('#d-gen').onclick = () => { cod.value = codigoAleatorio(); };
+  $('#d-cancelar').onclick = cerrarPanel;
+  $('#d-guardar').onclick = async () => {
+    try {
+      await DB.guardarDependiente({ id: d ? d.id : undefined, nombre: $('#d-nombre').value, codigo: cod.value });
+      cerrarPanel();
+      aviso('Guardado');
+      await recargar();
+    } catch (e) { aviso(e.message || 'No se pudo guardar.', true); }
+  };
+  const del = $('#d-eliminar');
+  if (del) del.onclick = async () => {
+    if (!confirm(`¿Eliminar a ${d.nombre}? Dejará de poder entrar. Sus ventas ya registradas se conservan.`)) return;
+    try {
+      await DB.eliminarDependiente(d.id);
+      cerrarPanel();
+      aviso('Eliminado (su historial se conserva)');
+      await recargar();
+    } catch (e) { aviso(e.message || 'No se pudo eliminar.', true); }
+  };
+}
+
+/* ---------- ajustes ---------- */
+
+function textoFallo(r) {
+  if (r.espera) return `Demasiados intentos. Espera ${r.espera >= 60 ? Math.ceil(r.espera / 60) + ' min' : r.espera + ' s'} y vuelve a probar.`;
+  return `Contraseña incorrecta. Te quedan ${r.restan} intento${r.restan === 1 ? '' : 's'} antes de una espera.`;
+}
+
+function vistaAjustes() {
+  $('#vista').innerHTML = `
+    <button class="sec volver" id="a-volver">← Más</button>
+    <h2>Ajustes</h2>
+    <h3>Establecimiento</h3>
+    <label>Nombre<input id="a-nombre" value="${esc(estado.establecimiento)}" maxlength="60" autocomplete="off"></label>
+    <button class="primario" id="a-guardar-nombre">Guardar nombre</button>
+
+    <h3 style="margin-top:26px">Cambiar contraseña</h3>
+    <label>Contraseña actual<input id="a-actual" type="password" autocomplete="current-password"></label>
+    <label>Contraseña nueva (mínimo ${Seg.MIN} caracteres)<input id="a-nueva" type="password" autocomplete="new-password"></label>
+    <label>Repite la contraseña nueva<input id="a-nueva2" type="password" autocomplete="new-password"></label>
+    <button class="primario" id="a-cambiar">Cambiar contraseña</button>
+
+    <h3 style="margin-top:26px">Código de recuperación</h3>
+    <p class="nota">Si olvidas la contraseña, este código es la única forma de entrar. Al generar uno nuevo, el anterior deja de valer.</p>
+    <label>Contraseña actual<input id="a-rec-pass" type="password" autocomplete="current-password"></label>
+    <button class="sec" id="a-rec">Generar código de recuperación nuevo</button>
+
+    <button class="sec grande" id="a-bloquear" style="margin-top:26px">Bloquear ahora</button>`;
+  $('#a-volver').onclick = volverAMas;
+  $('#a-bloquear').onclick = bloquear;
+
+  $('#a-guardar-nombre').onclick = async () => {
+    try {
+      await DB.guardarEstablecimiento($('#a-nombre').value);
+      aviso('Nombre guardado');
+      await recargar();
+    } catch (e) { aviso(e.message || 'No se pudo guardar.', true); }
+  };
+
+  $('#a-cambiar').onclick = async () => {
+    const actual = $('#a-actual').value, n1 = $('#a-nueva').value, n2 = $('#a-nueva2').value;
+    if (!actual) return aviso('Escribe la contraseña actual.', true);
+    if (n1 !== n2) return aviso('La contraseña nueva no coincide en las dos casillas.', true);
+    try {
+      const r = await Seg.cambiar(actual, n1);
+      if (!r.ok) return aviso(textoFallo(r), true);
+      $('#a-actual').value = $('#a-nueva').value = $('#a-nueva2').value = '';
+      aviso('Contraseña cambiada');
+      await recargar();
+    } catch (e) { aviso(e.message || 'No se pudo cambiar.', true); }
+  };
+
+  $('#a-rec').onclick = async () => {
+    const pass = $('#a-rec-pass').value;
+    if (!pass) return aviso('Escribe la contraseña actual.', true);
+    try {
+      const r = await Seg.nuevoCodigoRecuperacion(pass);
+      if (!r.ok) return aviso(textoFallo(r), true);
+      $('#a-rec-pass').value = '';
+      pantallaCodigoRecuperacion(r.codigo, () => { ocultarBloqueo(); recargar(); });
+    } catch (e) { aviso(e.message || 'No se pudo generar.', true); }
+  };
+}
 
 async function vistaRegistro() {
   $('#vista').innerHTML = `
@@ -652,7 +814,7 @@ function vistaCopia() {
   $('#vista').innerHTML = `
     <button class="sec volver" id="c-volver">← Más</button>
     <h2>Copia de seguridad</h2>
-    <p class="nota">Todo lo que registras vive solo en este dispositivo. Si se borran los datos del navegador o se pierde la tablet, sin copia se pierde todo. La copia incluye productos, entradas, precios, cambios pendientes y el registro.</p>
+    <p class="nota">Todo lo que registras vive solo en este dispositivo. Si se borran los datos del navegador o se pierde la tablet, sin copia se pierde todo. La copia incluye productos, entradas, precios, cambios pendientes, el registro y los dependientes con sus códigos. <b>No la compartas con los dependientes</b>: llevan los códigos a la vista. La contraseña de administrador no va en la copia.</p>
     <p>Última copia: <b>${estado.ultimaCopia ? esc(fechaHora(estado.ultimaCopia)) : 'ninguna todavía'}</b></p>
     <button class="primario grande" id="c-bajar">Guardar copia en el dispositivo</button>
     ${puedeCompartir ? '<button class="sec grande" id="c-enviar">Enviar copia (WhatsApp, Bluetooth…)</button>' : ''}
@@ -719,15 +881,166 @@ function vistaCopia() {
   };
 }
 
+/* ---------- bloqueo y contraseña ---------- */
+
+function mostrarBloqueo(html) {
+  const b = $('#bloqueo');
+  b.innerHTML = `<div class="bloqueo-caja">${html}</div>`;
+  b.hidden = false;
+  document.body.style.overflow = 'hidden';
+  b.scrollTop = 0;
+}
+function ocultarBloqueo() {
+  const b = $('#bloqueo');
+  b.hidden = true;
+  b.innerHTML = '';
+  document.body.style.overflow = '';
+}
+
+function pantallaInicial() {
+  mostrarBloqueo(`
+    <h2>☕ ${esc(estado.establecimiento)}</h2>
+    <p>Antes de empezar, protege la app con una contraseña. Solo la sabrás tú.</p>
+    <form id="b-form">
+      <label>Nombre del establecimiento<input id="b-nom" value="${esc(estado.establecimiento)}" maxlength="60" autocomplete="off"></label>
+      <label>Contraseña (mínimo ${Seg.MIN} caracteres)<input id="b-p1" type="password" autocomplete="new-password"></label>
+      <label>Repite la contraseña<input id="b-p2" type="password" autocomplete="new-password"></label>
+      <p class="nota" id="b-msg"></p>
+      <button class="primario grande" id="b-ok" type="submit">Continuar</button>
+    </form>`);
+  $('#b-form').onsubmit = async ev => {
+    ev.preventDefault();
+    const msg = t => { $('#b-msg').textContent = t; };
+    const p1 = $('#b-p1').value, p2 = $('#b-p2').value;
+    if (p1.length < Seg.MIN) return msg(`La contraseña debe tener al menos ${Seg.MIN} caracteres.`);
+    if (p1 !== p2) return msg('Las dos contraseñas no coinciden.');
+    try {
+      const nom = $('#b-nom').value.trim();
+      if (nom && nom !== estado.establecimiento) { await DB.guardarEstablecimiento(nom); await leerEstablecimiento(); }
+      const codigo = await Seg.crear(p1);
+      pantallaCodigoRecuperacion(codigo, desbloquear);
+    } catch (e) { msg(e.message || 'No se pudo guardar.'); }
+  };
+}
+
+/* Se muestra UNA vez. Hay que confirmar que se anotó. */
+function pantallaCodigoRecuperacion(codigo, alTerminar) {
+  mostrarBloqueo(`
+    <h2>Tu código de recuperación</h2>
+    <p>Si algún día olvidas la contraseña, <b>este código es la única forma de volver a entrar</b>. No hay correo ni servidor que lo recupere. Anótalo en papel y guárdalo en un lugar seguro, aparte de la tablet.</p>
+    <div class="codigo-rec" id="b-codigo">${esc(codigo)}</div>
+    <button class="sec" id="b-copiar" type="button">Copiar</button>
+    <label class="casilla"><input type="checkbox" id="b-anote"> Ya lo anoté en un lugar seguro</label>
+    <button class="primario grande" id="b-seguir" disabled>Continuar</button>`);
+  $('#b-anote').onchange = () => { $('#b-seguir').disabled = !$('#b-anote').checked; };
+  $('#b-copiar').onclick = async () => {
+    try { await navigator.clipboard.writeText(codigo); aviso('Copiado'); } catch (e) { aviso('No se pudo copiar: anótalo a mano.', true); }
+  };
+  $('#b-seguir').onclick = () => {
+    $('#b-codigo').textContent = '';
+    alTerminar();
+  };
+}
+
+function pantallaBloqueo() {
+  mostrarBloqueo(`
+    <h2>☕ ${esc(estado.establecimiento)}</h2>
+    <form id="b-form">
+      <label>Contraseña<input id="b-pass" type="password" autocomplete="current-password"></label>
+      <p class="nota" id="b-msg"></p>
+      <button class="primario grande" id="b-ok" type="submit">Entrar</button>
+    </form>
+    <button class="enlace" id="b-olvide" type="button">Olvidé mi contraseña</button>`);
+  $('#b-form').onsubmit = async ev => {
+    ev.preventDefault();
+    const v = $('#b-pass').value;
+    try {
+      const r = await Seg.verificar(v);
+      if (r.ok) return desbloquear();
+      $('#b-pass').value = '';
+      $('#b-msg').textContent = textoFallo(r);
+    } catch (e) { $('#b-msg').textContent = e.message || 'No se pudo comprobar.'; }
+  };
+  $('#b-olvide').onclick = pantallaRecuperar;
+  setTimeout(() => { const i = $('#b-pass'); if (i) i.focus(); }, 50);
+}
+
+function pantallaRecuperar() {
+  mostrarBloqueo(`
+    <h2>Recuperar acceso</h2>
+    <p>Escribe el código de recuperación que anotaste y elige una contraseña nueva. Después recibirás otro código de recuperación.</p>
+    <form id="b-form">
+      <label>Código de recuperación<input id="b-cod" autocomplete="off" autocapitalize="characters" placeholder="XXXX-XXXX-XXXX-XXXX"></label>
+      <label>Contraseña nueva (mínimo ${Seg.MIN} caracteres)<input id="b-p1" type="password" autocomplete="new-password"></label>
+      <label>Repite la contraseña nueva<input id="b-p2" type="password" autocomplete="new-password"></label>
+      <p class="nota" id="b-msg"></p>
+      <button class="primario grande" id="b-ok" type="submit">Restablecer</button>
+    </form>
+    <button class="enlace" id="b-atras" type="button">Volver</button>`);
+  $('#b-atras').onclick = pantallaBloqueo;
+  $('#b-form').onsubmit = async ev => {
+    ev.preventDefault();
+    const msg = t => { $('#b-msg').textContent = t; };
+    const p1 = $('#b-p1').value;
+    if (p1.length < Seg.MIN) return msg(`La contraseña debe tener al menos ${Seg.MIN} caracteres.`);
+    if (p1 !== $('#b-p2').value) return msg('Las dos contraseñas no coinciden.');
+    try {
+      const r = await Seg.recuperar($('#b-cod').value, p1);
+      if (!r.ok) {
+        return msg(r.espera
+          ? textoFallo(r)
+          : `Código incorrecto. Te quedan ${r.restan} intento${r.restan === 1 ? '' : 's'} antes de una espera.`);
+      }
+      pantallaCodigoRecuperacion(r.codigo, desbloquear);
+    } catch (e) { msg(e.message || 'No se pudo restablecer.'); }
+  };
+}
+
+async function desbloquear() {
+  estado.desbloqueada = true;
+  ocultarBloqueo();
+  await recargar();
+}
+
+function bloquear() {
+  estado.desbloqueada = false;
+  cerrarPanel();
+  $('#vista').innerHTML = '';
+  $('#menu').innerHTML = '';
+  $('#banner').hidden = true;
+  pantallaBloqueo();
+}
+
+/* Se bloquea sola si la app estuvo oculta más de 5 minutos. */
+const AUTOBLOQUEO_MS = 5 * 60 * 1000;
+let _ocultaDesde = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { _ocultaDesde = Date.now(); return; }
+  const fuera = _ocultaDesde ? Date.now() - _ocultaDesde : 0;
+  _ocultaDesde = 0;
+  if (estado.desbloqueada && fuera > AUTOBLOQUEO_MS) bloquear();
+});
+
 /* ---------- arranque ---------- */
+
+async function leerEstablecimiento() {
+  estado.establecimiento = await DB.leerConfig('establecimiento', 'Cafetería');
+  pintarTitulo();
+}
 
 (async () => {
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* no pasa nada */ }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
   $('#banner').onclick = verPendientes;
+  $('#btn-bloquear').onclick = bloquear;
   try {
-    await recargar();
+    await leerEstablecimiento();
+    if (!Seg.disponible()) {
+      mostrarBloqueo(`<h2>No se puede proteger con contraseña</h2><p>Esta forma de abrir la app no permite el cifrado necesario. Ábrela desde su dirección https (la de siempre).</p>`);
+      return;
+    }
+    if (await Seg.configurada()) pantallaBloqueo(); else pantallaInicial();
   } catch (e) {
-    $('#vista').innerHTML = `<p class="vacio">No se pudo abrir la base de datos: ${esc(e.message || e)}</p>`;
+    mostrarBloqueo(`<h2>Error</h2><p>No se pudo abrir la base de datos: ${esc(e.message || e)}</p>`);
   }
 })();
