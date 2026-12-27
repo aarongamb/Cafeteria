@@ -2,7 +2,7 @@
    Todo se guarda en el propio dispositivo; no necesita internet.
 
    Conceptos:
-   - producto: nombre, categoría, stock mínimo y presentaciones de VENTA (Unidad, Caja, Lote) con su precio.
+   - producto: nombre, categoría, stock mínimo y formatos libres (Rueda, Cajetilla, Cigarrillo, Caja, Lata…), cada uno con cuántas unidades trae y su precio de venta.
    - lote: cada entrada de almacén con su costo. Guarda cuántas unidades quedan en almacén
      y cuántas se enviaron a cafetería. Al enviar se toma del lote más viejo primero (FIFO).
    - pendientes: cambios que los dependientes todavía no tienen (precios, envíos, cambios de nombre).
@@ -16,7 +16,6 @@
 const DB = (() => {
   const NOMBRE = 'cafeteria';
   const VERSION = 3; // v2 añadió "movimientos" y v3 añade "dependientes"; los datos anteriores se conservan
-  const TIPOS = ['Unidad', 'Caja', 'Lote'];
   const MOTIVOS = ['Conteo físico', 'Rotura', 'Merma', 'Pérdida o robo', 'Vencido', 'Error de registro', 'Otro'];
   const ALMACENES = ['productos', 'lotes', 'pendientes', 'config', 'movimientos', 'dependientes'];
   const OBLIGATORIOS = ['productos', 'lotes', 'pendientes', 'config', 'movimientos']; // 'dependientes' es opcional en copias antiguas
@@ -120,28 +119,138 @@ const DB = (() => {
     cfg.put({ clave: 'versionCatalogo', valor: (reg ? reg.valor : 0) + 1 });
   }
 
-  function validarCantidadYUnidades(tipo, cantidad, por) {
-    if (!TIPOS.includes(tipo)) throw new Error('Tipo no válido.');
-    if (!Number.isInteger(cantidad) || cantidad < 1) throw new Error('La cantidad debe ser un número entero mayor que 0.');
-    if (!Number.isInteger(por) || por < 1 || (tipo !== 'Unidad' && por < 2)) {
-      throw new Error(`Las unidades por ${tipo.toLowerCase()} deben ser un número entero de 2 o más.`);
+  const LEGADO = ['Unidad', 'Caja', 'Lote'];
+
+  function validarFormato(n) {
+    if (!n) throw new Error('Falta el nombre del formato.');
+    if (n.length > 30) throw new Error('El nombre del formato es demasiado largo (máximo 30 letras).');
+    if (normN(n) === 'ajuste') throw new Error('“Ajuste” es un nombre reservado.');
+  }
+
+  /* Precio de un formato calculado por proporción desde otro: siempre se redondea hacia ARRIBA a un entero.
+     precioRef en centavos; devuelve centavos (múltiplo de 100). */
+  function precioProporcional(precioRef, unidadesRef, unidades) {
+    const centavos = Math.ceil((precioRef * unidades) / unidadesRef - 1e-9);
+    return Math.ceil(centavos / 100 - 1e-9) * 100;
+  }
+
+  /* CADENA DE EMPAQUE. Ej: Rueda → 24 Cajetilla → 20 Cigarrillo.
+     Devuelve [{nombre, unidades}] de mayor a menor; `unidades` = unidades pequeñas que trae UNA de ese formato.
+     Acepta la forma nueva ({formato, niveles:[{nombre, por}]}) y la antigua ({tipo, unidadesPor}). */
+  function armarCadena({ formato, tipo, niveles, unidadesPor }) {
+    const nombre = limpiar(formato != null ? formato : tipo);
+    if (!nombre) throw new Error('Elige el formato en que compraste.');
+    let lv = niveles;
+    if (!Array.isArray(lv)) {
+      if (!LEGADO.includes(nombre)) throw new Error('Tipo no válido.');
+      if (nombre !== 'Unidad' && (!Number.isInteger(unidadesPor) || unidadesPor < 2)) {
+        throw new Error(`Las unidades por ${nombre.toLowerCase()} deben ser un número entero de 2 o más.`);
+      }
+      lv = nombre === 'Unidad' ? [] : [{ nombre: 'Unidad', por: unidadesPor }];
+    }
+    if (lv.length > 2) throw new Error('Dentro del formato de compra caben como máximo dos niveles más.');
+    const nombres = [nombre, ...lv.map(x => limpiar(x.nombre))];
+    nombres.forEach(validarFormato);
+    if (new Set(nombres.map(normN)).size !== nombres.length) throw new Error('Los formatos de la cadena no pueden repetirse.');
+    const pors = lv.map(x => x.por);
+    pors.forEach((por, i) => {
+      if (!Number.isInteger(por) || por < 2) {
+        throw new Error(`Escribe cuántos ${nombres[i + 1].toLowerCase()} trae cada ${nombres[i].toLowerCase()} (número entero de 2 o más).`);
+      }
+    });
+    const cadena = nombres.map((n, i) => ({ nombre: n, unidades: pors.slice(i).reduce((a, b) => a * b, 1) }));
+    if (cadena[0].unidades > 1000000) throw new Error('Ese formato trae demasiadas unidades: revisa los números.');
+    return cadena;
+  }
+
+  /* Pone la cadena en los formatos del producto (crea los que faltan, actualiza cuántas unidades trae cada uno). */
+  function aplicarCadena(p, cadena) {
+    const notas = [];
+    const base = cadena[cadena.length - 1];
+    const baseAnt = p.presentaciones.find(x => x.unidades === 1);
+    if (baseAnt && normN(baseAnt.nombre) !== normN(base.nombre)) {
+      const choque = p.presentaciones.find(x => normN(x.nombre) === normN(base.nombre));
+      if (choque) throw new Error(`En ${p.nombre}, “${choque.nombre}” ya está registrado con ${choque.unidades} unidades: no puede ser también la unidad más pequeña.`);
+      notas.push(`la unidad más pequeña pasa de “${baseAnt.nombre}” a “${base.nombre}”`);
+      baseAnt.nombre = base.nombre;
+    }
+    for (const f of cadena) {
+      const pr = p.presentaciones.find(x => normN(x.nombre) === normN(f.nombre));
+      if (!pr) {
+        p.presentaciones.push({ nombre: f.nombre, unidades: f.unidades, precioVenta: null });
+      } else if (pr.unidades !== f.unidades) {
+        if (pr.unidades === 1 || f.unidades === 1) {
+          throw new Error(`En ${p.nombre}, “${pr.nombre}” ya está registrado con ${pr.unidades} unidad${pr.unidades === 1 ? '' : 'es'}: ahora no puede traer ${f.unidades}.`);
+        }
+        notas.push(`${pr.nombre} ahora trae ${f.unidades} u (antes ${pr.unidades})${pr.precioVenta != null ? ': revisa su precio de venta' : ''}`);
+        pr.unidades = f.unidades;
+      }
+    }
+    return notas;
+  }
+
+  const etiquetaPres = pr => `${pr.nombre}${pr.unidades > 1 ? ` (${pr.unidades} u)` : ''}`;
+
+  /* Fija los precios de venta de varios formatos de un producto.
+     precios: { nombreFormato: centavos | null (no se vende) }. ref: formato desde el que se calcularon los demás.
+     manuales: formatos cuyo precio puso el administrador a mano (el resto son calculados).
+     Devuelve los textos de los precios que cambiaron. */
+  function aplicarPrecios(p, precios, ref, manuales, refPrecio) {
+    const cambios = [];
+    const man = new Set(manuales || []);
+    for (const pr of p.presentaciones) {
+      if (!Object.prototype.hasOwnProperty.call(precios, pr.nombre)) continue;
+      const nuevo = precios[pr.nombre];
+      if (nuevo !== null && (!Number.isInteger(nuevo) || nuevo < 1)) throw new Error(`El precio de venta de ${pr.nombre} no es válido.`);
+      const antes = pr.precioVenta == null ? null : pr.precioVenta;
+      if (antes !== nuevo) {
+        if (antes == null) cambios.push(`Precio nuevo — ${p.nombre}: ${etiquetaPres(pr)} ${din(nuevo)}`);
+        else if (nuevo == null) cambios.push(`Ya no se vende por ${pr.nombre} — ${p.nombre}`);
+        else cambios.push(`Precio cambiado — ${p.nombre}: ${etiquetaPres(pr)} ${din(antes)} → ${din(nuevo)}`);
+        pr.precioVenta = nuevo;
+      }
+      if (nuevo != null && man.has(pr.nombre)) pr.manual = true; else delete pr.manual;
+    }
+    /* El formato de referencia puede no venderse: por eso se guarda también su precio. */
+    const refPr = p.presentaciones.find(x => x.nombre === ref);
+    if (refPr && Number.isInteger(refPrecio) && refPrecio >= 1) { p.refPres = ref; p.refPrecio = refPrecio; }
+    else if (refPr && refPr.precioVenta != null) { p.refPres = ref; p.refPrecio = refPr.precioVenta; }
+    else { delete p.refPres; delete p.refPrecio; }
+    return cambios;
+  }
+
+  /* Si hubo cambios de precio: sube la versión y deja un pendiente por cada uno. */
+  async function anotarCambiosPrecio(tx, p, cambios) {
+    if (!cambios.length) return;
+    await subirVersion(tx.objectStore('config'));
+    for (const texto of cambios) {
+      tx.objectStore('pendientes').put({ id: nuevoId(), tipo: 'precio', texto, fecha: Date.now() });
+      registrar(tx, 'precio', p, texto);
     }
   }
 
+  function validarCantidad(cantidad) {
+    if (!Number.isInteger(cantidad) || cantidad < 1) throw new Error('La cantidad debe ser un número entero mayor que 0.');
+  }
+
   /* ENTRADA AL ALMACÉN.
+     Se compra en un formato (ej: Rueda) que contiene otros (24 Cajetilla, y cada una 20 Cigarrillo).
      Si el producto no existe (se compara el nombre sin mayúsculas ni tildes) se crea aquí.
      Crea un lote con su costo total; el costo por unidad es costoTotal / unidades.
-     stockMinimo (opcional): cantidad de unidades en almacén a partir de la cual se avisa. */
-  async function registrarEntrada({ nombre, categoria, tipo, unidadesPor, cantidad, precioCompra, stockMinimo }) {
+     stockMinimo (opcional): unidades en almacén a partir de las cuales se avisa.
+     precios / ref / manuales (opcionales): precios de venta de los formatos, ya calculados por la pantalla. */
+  async function registrarEntrada({ nombre, categoria, formato, tipo, niveles, unidadesPor, cantidad, precioCompra, stockMinimo, precios, ref, refPrecio, manuales }) {
     const n = limpiar(nombre);
     if (!n) throw new Error('Falta el nombre del producto.');
-    const por = tipo === 'Unidad' ? 1 : unidadesPor;
-    validarCantidadYUnidades(tipo, cantidad, por);
+    const cadena = armarCadena({ formato, tipo, niveles, unidadesPor });
+    validarCantidad(cantidad);
     if (!Number.isInteger(precioCompra) || precioCompra < 1) throw new Error('Falta el precio de compra.');
     if (stockMinimo != null && (!Number.isInteger(stockMinimo) || stockMinimo < 0)) throw new Error('El stock mínimo debe ser un número entero (0 o más).');
+    const compra = cadena[0];
+    const por = compra.unidades;
 
     const db = await abrir();
-    const tx = db.transaction(['productos', 'lotes', 'movimientos'], 'readwrite');
+    const tx = db.transaction(['productos', 'lotes', 'movimientos', 'pendientes', 'config'], 'readwrite');
     const fin = terminar(tx);
     fin.catch(() => {});
     const prods = tx.objectStore('productos');
@@ -158,7 +267,7 @@ const DB = (() => {
         activo: true,
         creado: Date.now(),
         stockMinimo: 0,
-        presentaciones: [{ nombre: 'Unidad', unidades: 1, precioVenta: null }]
+        presentaciones: []
       };
     } else if (p.activo === false) {
       p.activo = true;
@@ -168,10 +277,11 @@ const DB = (() => {
       p.stockMinimo = stockMinimo;
       notaMinimo = stockMinimo > 0 ? ` · aviso de stock mínimo: ${stockMinimo} u` : ' · aviso de stock mínimo quitado';
     }
-    if (tipo !== 'Unidad') {
-      const pr = presDe(p, tipo);
-      if (!pr) p.presentaciones.push({ nombre: tipo, unidades: por, precioVenta: null });
-      else if (pr.precioVenta == null) pr.unidades = por;
+    let notas;
+    try { notas = aplicarCadena(p, cadena); } catch (e) { tx.abort(); throw e; }
+    let cambios = [];
+    if (precios) {
+      try { cambios = aplicarPrecios(p, precios, ref, manuales, refPrecio); } catch (e) { tx.abort(); throw e; }
     }
     prods.put(p);
 
@@ -180,30 +290,31 @@ const DB = (() => {
       id: nuevoId(),
       productoId: p.id,
       fecha: Date.now(),
-      presentacion: tipo,
+      presentacion: compra.nombre,
       cantidad,
       unidadesPor: por,
       unidades,
       almacen: unidades,
       cafeteria: 0,
-      costoTotal: Math.round(cantidad * precioCompra)
+      costoTotal: Math.round(cantidad * precioCompra),
+      cadena
     };
     tx.objectStore('lotes').put(lote);
+    const detalle = cadena.length > 2 ? ` (${cadena.slice(1).map((f, i) => `${i === 0 ? cadena[0].unidades / f.unidades : cadena[1].unidades / f.unidades} ${f.nombre.toLowerCase()}`).join(' × ')})` : '';
     registrar(tx, 'entrada', p,
-      `Entrada${nuevo ? ' (producto nuevo)' : ''}: ${cantidad} × ${tipo}${por > 1 ? ` de ${por} u` : ''} de ${p.nombre} · ${unidades} u · costo por unidad ${dinU(costoU(lote))} (total ${din(lote.costoTotal)})${notaMinimo}`);
+      `Entrada${nuevo ? ' (producto nuevo)' : ''}: ${cantidad} × ${compra.nombre}${por > 1 ? ` de ${por} u` : ''}${detalle} de ${p.nombre} · ${unidades} u · costo por unidad ${dinU(costoU(lote))} (total ${din(lote.costoTotal)})${notaMinimo}${notas.length ? ' · ' + notas.join(' · ') : ''}`);
+    await anotarCambiosPrecio(tx, p, cambios);
     await fin;
     return { producto: p, lote, nuevo };
   }
 
   /* SALIDA A CAFETERÍA.
-     Se envía por Unidad, Caja o Lote y se fija el precio de venta de esa presentación.
+     Se envía en cualquier formato del producto y se fijan los precios de venta.
      Las unidades se toman del lote más viejo primero (FIFO).
-     Si el precio (o las unidades por caja/lote) cambia, sube la versión y queda pendiente. */
-  async function enviarACafeteria({ productoId, tipo, unidadesPor, cantidad, precioVenta }) {
-    const por = tipo === 'Unidad' ? 1 : unidadesPor;
-    validarCantidadYUnidades(tipo, cantidad, por);
-    if (!Number.isInteger(precioVenta) || precioVenta < 1) throw new Error('Falta el precio de venta.');
-    const unidades = cantidad * por;
+     Si algún precio cambia, sube la versión y queda pendiente.
+     Forma nueva: precios (todos los formatos), ref, manuales. Forma antigua: precioVenta del formato enviado. */
+  async function enviarACafeteria({ productoId, tipo, unidadesPor, cantidad, precioVenta, precios, ref, refPrecio, manuales }) {
+    validarCantidad(cantidad);
 
     const db = await abrir();
     const tx = db.transaction(['productos', 'lotes', 'pendientes', 'config', 'movimientos'], 'readwrite');
@@ -212,18 +323,22 @@ const DB = (() => {
     const prods = tx.objectStore('productos');
     const lotes = tx.objectStore('lotes');
     const pend = tx.objectStore('pendientes');
-    const cfg = tx.objectStore('config');
 
     const p = await pedir(prods.get(productoId));
     if (!p) { tx.abort(); throw new Error('No se encontró el producto.'); }
+    const falla = msg => { tx.abort(); throw new Error(msg); };
+
+    let pr = p.presentaciones.find(x => x.nombre === tipo);
+    const por = tipo === 'Unidad' ? 1 : (unidadesPor != null ? unidadesPor : (pr ? pr.unidades : undefined));
+    if (!Number.isInteger(por) || por < 1) falla('Faltan las unidades de ese formato.');
+    if (LEGADO.includes(tipo) && tipo !== 'Unidad' && por < 2) falla(`Las unidades por ${tipo.toLowerCase()} deben ser un número entero de 2 o más.`);
+    if (!precios && (!Number.isInteger(precioVenta) || precioVenta < 1)) falla('Falta el precio de venta.');
+    const unidades = cantidad * por;
 
     const delProducto = await pedir(lotes.index('porProducto').getAll(productoId));
     delProducto.sort((a, b) => a.fecha - b.fecha);
     const disponible = delProducto.reduce((s, l) => s + l.almacen, 0);
-    if (disponible < unidades) {
-      tx.abort();
-      throw new Error(`En almacén solo hay ${disponible} unidades de ${p.nombre}.`);
-    }
+    if (disponible < unidades) falla(`En almacén solo hay ${disponible} unidades de ${p.nombre}.`);
 
     let faltan = unidades;
     let costo = 0;
@@ -239,30 +354,26 @@ const DB = (() => {
       }
     }
 
-    let pr = presDe(p, tipo);
     if (!pr) { pr = { nombre: tipo, unidades: por, precioVenta: null }; p.presentaciones.push(pr); }
-    const antesPrecio = pr.precioVenta;
     const antesUnidades = pr.unidades;
-    if (antesPrecio !== precioVenta || antesUnidades !== por) {
-      pr.precioVenta = precioVenta;
-      pr.unidades = por;
-      prods.put(p);
-      await subirVersion(cfg);
-      const etiqueta = `${tipo}${por > 1 ? ` (${por} u)` : ''}`;
-      let texto;
-      if (antesPrecio == null) {
-        texto = `Precio nuevo — ${p.nombre}: ${etiqueta} ${din(precioVenta)}`;
-      } else {
-        texto = `Precio cambiado — ${p.nombre}: ${etiqueta} ${antesPrecio !== precioVenta ? `${din(antesPrecio)} → ${din(precioVenta)}` : din(precioVenta)}`;
-        if (antesUnidades !== por) texto += ` (antes ${antesUnidades} u por ${tipo.toLowerCase()})`;
-      }
-      pend.put({ id: nuevoId(), tipo: 'precio', texto, fecha: Date.now() });
-      registrar(tx, 'precio', p, texto);
+    pr.unidades = por;
+    let cambios;
+    try {
+      cambios = aplicarPrecios(p, precios || { [tipo]: precioVenta }, precios ? ref : pr.nombre, precios ? manuales : [], precios ? refPrecio : precioVenta);
+    } catch (e) { tx.abort(); throw e; }
+    if (!p.presentaciones.some(x => x.precioVenta != null)) falla('Falta el precio de venta.');
+    if (antesUnidades !== por && !cambios.length) {
+      cambios.push(`Precio cambiado — ${p.nombre}: ${etiquetaPres(pr)} ${din(pr.precioVenta || 0)} (antes ${antesUnidades} u por ${tipo.toLowerCase()})`);
+    } else if (antesUnidades !== por) {
+      cambios[cambios.length - 1] += ` (antes ${antesUnidades} u por ${tipo.toLowerCase()})`;
     }
+    prods.put(p);
+    await anotarCambiosPrecio(tx, p, cambios);
 
     const textoEnvio = `${cantidad} × ${tipo}${por > 1 ? ` de ${por} u` : ''} de ${p.nombre} (${unidades} u)`;
     pend.put({ id: nuevoId(), tipo: 'envio', texto: `Enviado a cafetería: ${textoEnvio}`, fecha: Date.now() });
-    registrar(tx, 'salida', p, `Salida a cafetería: ${textoEnvio} · precio ${din(precioVenta)} por ${tipo.toLowerCase()} · costo ${din(Math.round(costo))}`);
+    const precioEnv = pr.precioVenta != null ? ` · precio ${din(pr.precioVenta)} por ${tipo.toLowerCase()}` : '';
+    registrar(tx, 'salida', p, `Salida a cafetería: ${textoEnvio}${precioEnv} · costo ${din(Math.round(costo))}`);
     await fin;
   }
 
@@ -584,7 +695,7 @@ const DB = (() => {
     nuevoId, MOTIVOS,
     listarProductos, listarLotes, listarPendientes, listarMovimientos, listarDependientes, leerConfig, guardarConfig, anotar,
     guardarEstablecimiento, guardarDependiente, cambiarEstadoDependiente, eliminarDependiente,
-    registrarEntrada, enviarACafeteria, editarProducto, ajustarAlmacen, corregirCostoLote, anularEntrada,
+    registrarEntrada, enviarACafeteria, precioProporcional, editarProducto, ajustarAlmacen, corregirCostoLote, anularEntrada,
     exportarTodo, marcarCopia, restaurarTodo
   };
 })();

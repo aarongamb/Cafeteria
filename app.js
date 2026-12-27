@@ -3,7 +3,6 @@
    Todo queda detrás de la contraseña (ver seguridad.js). */
 
 const CATEGORIAS = ['Bebidas', 'Comestibles', 'Cigarros y tabacos', 'Higiene', 'Cocina', 'Otros'];
-const TIPOS = ['Unidad', 'Caja', 'Lote'];
 const MENU = [['inventario', 'Inventario'], ['entrada', 'Entrada'], ['salida', 'Salida'], ['mas', 'Más']];
 const DIAS_AVISO_COPIA = 7;
 
@@ -21,29 +20,9 @@ const fechaCorta = t => new Date(t).toLocaleDateString('es');
 const fechaHora = t => new Date(t).toLocaleString('es');
 
 const estado = {
-  productos: [], lotes: [], pendientes: [], dependientes: [], establecimiento: 'Cafetería', desbloqueada: false, verElim: false, version: 0, ultimaCopia: null,
+  productos: [], lotes: [], pendientes: [], dependientes: [], formatosExtra: [], salidaProd: null, establecimiento: 'Cafetería', desbloqueada: false, verElim: false, version: 0, ultimaCopia: null,
   pestana: 'inventario', sub: '', busqueda: '', categoria: 'Todas', filtroReg: '', limiteReg: 100
 };
-
-function nombreTipo(tipo, plural) {
-  const m = { Unidad: ['unidad', 'unidades'], Caja: ['caja', 'cajas'], Lote: ['lote', 'lotes'] }[tipo];
-  return plural ? m[1] : m[0];
-}
-
-/* Unidades por caja/lote que ya conocemos de ese producto (para rellenar el campo). */
-function unidadesConocidas(p, tipo) {
-  if (!p || tipo === 'Unidad') return '';
-  const pr = p.presentaciones.find(x => x.nombre === tipo);
-  if (pr && pr.unidades > 1) return String(pr.unidades);
-  const l = estado.lotes
-    .filter(x => x.productoId === p.id && x.presentacion === tipo)
-    .sort((a, b) => b.fecha - a.fecha)[0];
-  if (l) {
-    const u = l.unidadesPor || (l.cantidad ? l.unidades / l.cantidad : 0);
-    if (u > 1) return String(u);
-  }
-  return '';
-}
 
 /* Costo (en centavos) de sacar `unidades` del almacén según los lotes, más viejo primero.
    Devuelve null si no alcanza. */
@@ -106,11 +85,12 @@ function mapaStock() {
 }
 
 async function recargar() {
-  const [productos, lotes, pendientes, dependientes, version, ultimaCopia, establecimiento] = await Promise.all([
+  const [productos, lotes, pendientes, dependientes, version, ultimaCopia, establecimiento, formatosExtra] = await Promise.all([
     DB.listarProductos(), DB.listarLotes(), DB.listarPendientes(), DB.listarDependientes(),
-    DB.leerConfig('versionCatalogo', 0), DB.leerConfig('ultimaCopia', null), DB.leerConfig('establecimiento', 'Cafetería')
+    DB.leerConfig('versionCatalogo', 0), DB.leerConfig('ultimaCopia', null), DB.leerConfig('establecimiento', 'Cafetería'),
+    DB.leerConfig('formatosExtra', [])
   ]);
-  Object.assign(estado, { productos, lotes, pendientes, dependientes, version, ultimaCopia, establecimiento });
+  Object.assign(estado, { productos, lotes, pendientes, dependientes, version, ultimaCopia, establecimiento, formatosExtra });
   pintar();
 }
 
@@ -153,6 +133,287 @@ function verPendientes() {
     <div class="acciones"><button class="sec" id="p-cerrar">Cerrar</button></div>`);
   $('#p-cerrar').onclick = cerrarPanel;
 }
+
+/* ---------- formatos ---------- */
+
+const FORMATOS_BASE = ['Caja', 'Cajón', 'Rueda', 'Paquete', 'Cajetilla', 'Bolsa', 'Pomo', 'Botella', 'Lata', 'Litro', 'Unidad', 'Cigarrillo'];
+
+function nombreTipo(tipo, plural) {
+  const t = String(tipo || '').toLowerCase();
+  if (!plural) return t;
+  if (/[aeiouáéíóú]$/.test(t)) return t + 's';
+  if (t.endsWith('z')) return t.slice(0, -1) + 'ces';
+  return t + 'es';
+}
+
+/* Todos los formatos conocidos: los de la lista, los que ya usaste y los que añadiste con “Otro…”. */
+function opcionesFormato() {
+  const vistos = new Set();
+  const salida = [];
+  const todos = [...FORMATOS_BASE, ...estado.formatosExtra];
+  estado.productos.forEach(p => p.presentaciones.forEach(x => todos.push(x.nombre)));
+  for (const f of todos) {
+    const k = norm(f);
+    if (!k || vistos.has(k)) continue;
+    vistos.add(k);
+    salida.push(f);
+  }
+  return salida;
+}
+
+async function recordarFormato(nombre) {
+  const k = norm(nombre);
+  if (!k || opcionesFormato().some(f => norm(f) === k)) return;
+  estado.formatosExtra = [...estado.formatosExtra, nombre];
+  try { await DB.guardarConfig('formatosExtra', estado.formatosExtra); } catch (e) { /* no pasa nada */ }
+}
+
+/* ---------- selector propio (sustituye a las listas desplegables del navegador) ---------- */
+
+const _sel = {};
+
+/* Devuelve el HTML del campo. cfg: { titulo, opciones (lista o función), valor, vacio (texto de “ninguno”),
+   conVacio (ofrece la opción de dejarlo vacío), otro (permite escribir uno nuevo), buscar } */
+function selector(id, cfg) {
+  _sel[id] = cfg;
+  const v = cfg.valor || '';
+  return `<button type="button" class="sel${v ? '' : ' vacio-sel'}" id="${id}" data-valor="${esc(v)}"><span class="sel-txt">${esc(v || cfg.vacio || 'Elegir…')}</span><span class="sel-flecha">▾</span></button>`;
+}
+
+const valorSel = id => ($('#' + id) || { dataset: {} }).dataset.valor || '';
+
+function ponerSel(id, valor) {
+  const b = $('#' + id);
+  if (!b) return;
+  const cfg = _sel[id] || {};
+  b.dataset.valor = valor || '';
+  b.classList.toggle('vacio-sel', !valor);
+  $('.sel-txt', b).textContent = valor || cfg.vacio || 'Elegir…';
+}
+
+function enlazarSelectores(raiz = document) {
+  $$('.sel', raiz).forEach(b => { b.onclick = () => abrirSelector(b.id); });
+}
+
+function cerrarSelector() {
+  const s = $('#selector');
+  s.hidden = true;
+  s.innerHTML = '';
+}
+
+function abrirSelector(id) {
+  const cfg = _sel[id];
+  const boton = $('#' + id);
+  if (!cfg || !boton) return;
+  const actual = boton.dataset.valor;
+  const todas = typeof cfg.opciones === 'function' ? cfg.opciones() : cfg.opciones;
+  const s = $('#selector');
+  s.innerHTML = `<div class="sel-hoja" role="dialog">
+    <h3>${esc(cfg.titulo || 'Elegir')}</h3>
+    ${cfg.buscar ? '<input id="sel-q" type="search" placeholder="Buscar…" autocomplete="off">' : ''}
+    <div class="sel-lista" id="sel-lista"></div>
+    ${cfg.otro ? '<div class="sel-otro"><input id="sel-otro" placeholder="Otro: escribe el nombre" maxlength="30" autocomplete="off"><button type="button" class="primario" id="sel-usar">Usar</button></div>' : ''}
+    <button type="button" class="sec grande" id="sel-cerrar">Cancelar</button>
+  </div>`;
+  s.hidden = false;
+  const elegir = v => {
+    cerrarSelector();
+    ponerSel(id, v);
+    boton.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const pintarLista = () => {
+    const q = $('#sel-q') ? norm($('#sel-q').value) : '';
+    const filas = [];
+    if (cfg.conVacio) filas.push(`<button type="button" class="suave${!actual ? ' on' : ''}" data-v="">${esc(cfg.vacio || 'Ninguno')}</button>`);
+    todas.filter(o => norm(o).includes(q)).forEach(o => filas.push(`<button type="button"${o === actual ? ' class="on"' : ''} data-v="${esc(o)}">${esc(o)}</button>`));
+    $('#sel-lista').innerHTML = filas.join('') || '<p class="vacio">Nada con ese texto.</p>';
+    $$('#sel-lista button').forEach(b => { b.onclick = () => elegir(b.dataset.v); });
+  };
+  pintarLista();
+  if ($('#sel-q')) $('#sel-q').oninput = pintarLista;
+  $('#sel-cerrar').onclick = cerrarSelector;
+  s.onclick = ev => { if (ev.target === s) cerrarSelector(); };
+  const usar = $('#sel-usar');
+  if (usar) {
+    const aplicar = async () => {
+      const v = $('#sel-otro').value.trim().replace(/\s+/g, ' ');
+      if (!v) return;
+      if (norm(v) === 'ajuste') return aviso('“Ajuste” es un nombre reservado.', true);
+      if (cfg.otro === 'formato') await recordarFormato(v);
+      const igual = (typeof cfg.opciones === 'function' ? cfg.opciones() : cfg.opciones).find(o => norm(o) === norm(v));
+      elegir(igual || v);
+    };
+    usar.onclick = aplicar;
+    $('#sel-otro').onkeydown = ev => { if (ev.key === 'Enter') { ev.preventDefault(); aplicar(); } };
+  }
+}
+
+/* ---------- precios de venta por formato ---------- */
+
+/* Cada formato tiene su precio. Se escribe UNO (el de referencia, en negro) y los demás se calculan
+   por proporción, siempre redondeando hacia arriba a entero (azul, “calculado”). Si el administrador
+   escribe otro a mano, queda en naranja y ya no se recalcula (↺ vuelve al calculado).
+
+   formatos: [{nombre, unidades}]   (unidades puede ser null si todavía no se sabe)
+   guardado: { precios: {nombre: centavos|null}, manuales: [nombre], ref: nombre|null }  (lo que ya tiene el producto) */
+
+const precioProporcional = (...a) => DB.precioProporcional(...a);
+const fmtPrecio = c => (c == null ? '' : c % 100 === 0 ? String(c / 100) : din(c));
+
+function crearBloquePrecios(contenedor, { titulo, nota }) {
+  let filas = [];
+  const memoria = {}; // por nombre: estado de la fila, para no perderlo si cambia la cadena
+  let guardado = { precios: {}, manuales: [], ref: null };
+  let hayGuardado = false;
+
+  const refFila = () => filas.find(f => f.modo === 'ref' && f.valor != null);
+
+  function recalcular() {
+    const r = refFila();
+    for (const f of filas) {
+      if (f.modo !== 'auto') continue;
+      f.valor = r && f.unidades && r.unidades && f !== r ? precioProporcional(r.valor, r.unidades, f.unidades) : null;
+    }
+  }
+
+  function pintarValores(salvo) {
+    filas.forEach((f, i) => {
+      const fila = $(`.fila-precio[data-i="${i}"]`, contenedor);
+      if (!fila) return;
+      const inp = $('.vp-i', fila);
+      if (i !== salvo) inp.value = fmtPrecio(f.valor);
+      inp.disabled = !f.vender;
+      inp.className = 'vp-i' + (f.modo === 'auto' && f.valor != null ? ' num-calc' : f.modo === 'manual' ? ' num-manual' : '');
+      fila.classList.toggle('es-manual', f.modo === 'manual');
+      const e = $('.vp-e', fila);
+      if (!f.vender) e.textContent = 'No se vende en este formato';
+      else if (f.modo === 'auto' && f.valor != null) e.textContent = 'calculado por proporción (redondeado hacia arriba)';
+      else if (f.modo === 'manual') e.textContent = 'precio tuyo (no se recalcula)';
+      else if (f.modo === 'ref') e.textContent = 'precio de referencia: de aquí salen los demás';
+      else e.textContent = f.unidades ? '' : 'faltan datos del formato';
+    });
+  }
+
+  function pintar() {
+    if (!filas.length) { contenedor.innerHTML = ''; return; }
+    contenedor.innerHTML = `<div class="bloque-precios">
+      <h3>${esc(titulo)}</h3>
+      <p class="nota">${nota}</p>
+      <p class="leyenda">Negro: lo escribiste tú · <span class="num-calc">azul</span>: calculado por la app · <span class="num-manual">naranja</span>: calculado, pero lo cambiaste a mano</p>
+      ${filas.map((f, i) => `<div class="fila-precio" data-i="${i}">
+        <label class="casilla"><input type="checkbox" class="vp-v"${f.vender ? ' checked' : ''}> <span>${esc(f.nombre)}${f.unidades > 1 ? ` <small>(${f.unidades} u)</small>` : ''}</span></label>
+        <input class="vp-i" inputmode="decimal" placeholder="Precio" autocomplete="off">
+        <button type="button" class="sec vp-r" title="Volver al precio calculado">↺</button>
+        <small class="vp-e"></small>
+      </div>`).join('')}
+    </div>`;
+    $$('.fila-precio', contenedor).forEach(fila => {
+      const i = Number(fila.dataset.i);
+      const f = filas[i];
+      $('.vp-v', fila).onchange = ev => {
+        f.vender = ev.target.checked;
+        recalcular(); pintarValores(-1); avisar();
+      };
+      $('.vp-r', fila).onclick = () => { f.modo = 'auto'; recalcular(); pintarValores(-1); avisar(); };
+      $('.vp-i', fila).oninput = ev => {
+        const t = ev.target.value.trim();
+        if (t === '') {
+          f.valor = null;
+          if (f.modo === 'ref' || f.modo === 'manual') f.modo = 'auto';
+        } else {
+          const c = aCentavos(t);
+          if (c === null || c < 1) { return; }
+          const otraRef = filas.find(x => x !== f && x.modo === 'ref' && x.valor != null);
+          f.valor = c;
+          f.modo = otraRef ? 'manual' : 'ref';
+        }
+        recalcular(); pintarValores(i); avisar();
+      };
+    });
+    pintarValores(-1);
+  }
+
+  let _cb = null;
+  const avisar = () => { if (_cb) _cb(); };
+
+  return {
+    alCambiar(cb) { _cb = cb; },
+    /* Reinicia con lo que ya tiene el producto */
+    cargar(g) {
+      guardado = g || { precios: {}, manuales: [], ref: null };
+      hayGuardado = Object.values(guardado.precios).some(v => v != null);
+      for (const k of Object.keys(memoria)) delete memoria[k];
+    },
+    /* Cambia la lista de formatos (por ejemplo, al cambiar la cadena) conservando lo ya escrito */
+    actualizar(formatos) {
+      const previas = {};
+      filas.forEach(f => { previas[f.nombre] = f; Object.assign(memoria, { [f.nombre]: f }); });
+      filas = formatos.map(fm => {
+        const antes = memoria[fm.nombre];
+        if (antes) return { ...antes, unidades: fm.unidades };
+        const pv = guardado.precios[fm.nombre];
+        const f = { nombre: fm.nombre, unidades: fm.unidades, vender: hayGuardado ? (fm.nombre in guardado.precios ? pv != null : true) : true, modo: 'auto', valor: null };
+        if (guardado.ref === fm.nombre && guardado.refPrecio != null) {
+          f.valor = guardado.refPrecio;
+          f.modo = 'ref';
+        } else if (pv != null) {
+          f.valor = pv;
+          f.modo = guardado.ref === fm.nombre ? 'ref' : guardado.manuales.includes(fm.nombre) ? 'manual' : 'auto';
+        }
+        return f;
+      });
+      // productos antiguos sin referencia guardada: el formato con más unidades que tenga precio es la referencia;
+      // los demás son “auto” si coinciden con el cálculo y “manual” si no
+      if (!filas.some(f => f.modo === 'ref') && filas.some(f => f.valor != null)) {
+        const cand = filas.filter(f => f.valor != null && f.unidades).sort((a, b) => b.unidades - a.unidades)[0];
+        if (cand) {
+          cand.modo = 'ref';
+          filas.forEach(f => {
+            if (f === cand || f.valor == null || !f.unidades) return;
+            f.modo = precioProporcional(cand.valor, cand.unidades, f.unidades) === f.valor ? 'auto' : 'manual';
+          });
+        }
+      }
+      const guardados = filas.map(f => ({ n: f.nombre, v: f.valor }));
+      recalcular();
+      // un precio guardado “auto” que ya no coincide (cambió el empaque) se recalcula: eso es un cambio de precio
+      void guardados;
+      pintar();
+    },
+    /* Pone el precio de referencia de un formato (por ejemplo, al cambiar “Sale por”) */
+    filas: () => filas,
+    leer() {
+      const precios = {};
+      const manuales = [];
+      for (const f of filas) {
+        precios[f.nombre] = f.vender && f.valor != null ? f.valor : null;
+        if (f.vender && f.valor != null && f.modo === 'manual') manuales.push(f.nombre);
+      }
+      const r = refFila();
+      return { precios, manuales, ref: r ? r.nombre : null, refPrecio: r ? r.valor : null, hayPrecio: Object.values(precios).some(v => v != null) };
+    },
+    /* ¿Hay algún campo con texto que no se entiende? */
+    /* formatos cuyo precio guardado va a cambiar: [{nombre, antes, ahora}] */
+    cambiados() {
+      return filas.filter(f => guardado.precios[f.nombre] != null && (f.vender ? f.valor : null) !== guardado.precios[f.nombre])
+        .map(f => ({ nombre: f.nombre, antes: guardado.precios[f.nombre], ahora: f.vender ? f.valor : null }));
+    },
+    huboCambios() {
+      return filas.some(f => (guardado.precios[f.nombre] == null ? null : guardado.precios[f.nombre]) !== (f.vender ? f.valor : null));
+    }
+  };
+}
+
+/* Lo que ya tiene guardado un producto (para precargar el bloque de precios) */
+function preciosGuardados(p) {
+  if (!p) return { precios: {}, manuales: [], ref: null };
+  const precios = {};
+  const manuales = [];
+  p.presentaciones.forEach(x => { precios[x.nombre] = x.precioVenta == null ? null : x.precioVenta; if (x.manual) manuales.push(x.nombre); });
+  return { precios, manuales, ref: p.refPres || null, refPrecio: p.refPrecio == null ? null : p.refPrecio };
+}
+
+const ordenFormatos = p => [...p.presentaciones].sort((a, b) => b.unidades - a.unidades);
 
 /* ---------- inventario ---------- */
 
@@ -272,19 +533,20 @@ function formEditar(id) {
   abrirPanel(`
     <h2>Editar producto</h2>
     <label>Nombre<input id="x-nom" value="${esc(p.nombre)}" autocomplete="off"></label>
-    <label>Categoría<select id="x-cat">${cats.map(c => `<option${c === p.categoria ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
+    <div class="campo"><span>Categoría</span>${selector('x-cat', { titulo: 'Categoría', opciones: cats, valor: p.categoria })}</div>
     <label>Avisar cuando en almacén queden esta cantidad de unidades o menos (0 = sin aviso)<input id="x-min" inputmode="numeric" value="${p.stockMinimo || 0}" autocomplete="off"></label>
     <p class="nota">Si cambias el nombre o la categoría, queda anotado como cambio pendiente de sincronizar. El stock mínimo es solo tuyo: no se sincroniza.</p>
     <div class="acciones">
       <button class="sec" id="x-cancel">Cancelar</button>
       <button class="primario" id="x-ok">Guardar</button>
     </div>`);
+  enlazarSelectores($('#panel'));
   $('#x-cancel').onclick = () => verProducto(id);
   $('#x-ok').onclick = async () => {
     const min = aEnteroCero($('#x-min').value);
     if (min === null) return aviso('El stock mínimo debe ser un número entero (0 si no quieres aviso).', true);
     try {
-      await DB.editarProducto(id, { nombre: $('#x-nom').value, categoria: $('#x-cat').value, stockMinimo: min });
+      await DB.editarProducto(id, { nombre: $('#x-nom').value, categoria: valorSel('x-cat'), stockMinimo: min });
       cerrarPanel();
       aviso('Cambios guardados');
       await recargar();
@@ -303,7 +565,7 @@ function formAjuste(id) {
     <p><b>${esc(p.nombre)}</b></p>
     <p class="nota">Según el sistema hay <b>${actual} u</b> en almacén. Cuenta lo que hay de verdad y escribe esa cantidad: la app calcula la diferencia. Quedará anotado el motivo.</p>
     <label>Cantidad real en almacén (unidades)<input id="a-real" inputmode="numeric" placeholder="Ej: ${actual}" autocomplete="off"></label>
-    <label>Motivo<select id="a-mot">${DB.MOTIVOS.map(m => `<option>${esc(m)}</option>`).join('')}</select></label>
+    <div class="campo"><span>Motivo</span>${selector('a-mot', { titulo: 'Motivo del ajuste', opciones: DB.MOTIVOS, valor: DB.MOTIVOS[0] })}</div>
     <label>Nota (obligatoria si el motivo es “Otro”)<input id="a-nota" autocomplete="off"></label>
     <div id="a-info" class="info"></div>
     <div class="acciones">
@@ -324,13 +586,14 @@ function formAjuste(id) {
       caja.innerHTML = `Sobran <b>${dif}</b> unidades: se suman como un lote de ajuste${cu != null ? ` valorado al costo de la última compra (${dinU(cu)} por unidad)` : ''}.`;
     }
   };
+  enlazarSelectores($('#panel'));
   $('#a-real').addEventListener('input', info);
   $('#a-cancel').onclick = () => verProducto(id);
   $('#a-ok').onclick = async () => {
     const real = aEnteroCero($('#a-real').value);
     if (real === null) return aviso('Escribe la cantidad real (un número entero, 0 o más).', true);
     try {
-      const r = await DB.ajustarAlmacen({ productoId: id, real, motivo: $('#a-mot').value, nota: $('#a-nota').value });
+      const r = await DB.ajustarAlmacen({ productoId: id, real, motivo: valorSel('a-mot'), nota: $('#a-nota').value });
       cerrarPanel();
       aviso(`Ajuste aplicado: ${r.diferencia > 0 ? '+' : ''}${r.diferencia} u`);
       await recargar();
@@ -387,45 +650,115 @@ function verLote(loteId) {
 
 /* ---------- entrada al almacén ---------- */
 
+/* Cadena de empaque del último lote de un producto, para rellenar el formulario. */
+function cadenaUltima(p) {
+  if (!p) return null;
+  const l = estado.lotes
+    .filter(x => x.productoId === p.id && x.presentacion !== 'Ajuste')
+    .sort((a, b) => b.fecha - a.fecha)[0];
+  if (!l) return null;
+  let c = l.cadena;
+  if (!c) {
+    const por = l.unidadesPor || (l.cantidad ? l.unidades / l.cantidad : 1);
+    const base = p.presentaciones.find(x => x.unidades === 1);
+    c = por > 1 ? [{ nombre: l.presentacion, unidades: por }, { nombre: base ? base.nombre : 'Unidad', unidades: 1 }] : [{ nombre: l.presentacion, unidades: 1 }];
+  }
+  const r = { f1: c[0].nombre, f2: '', p2: '', f3: '', p3: '' };
+  if (c[1]) { r.f2 = c[1].nombre; r.p2 = String(c[0].unidades / c[1].unidades); }
+  if (c[2]) { r.f3 = c[2].nombre; r.p3 = String(c[1].unidades / c[2].unidades); }
+  return r;
+}
+
 function vistaEntrada() {
   const st = mapaStock();
   const activos = estado.productos.filter(p => p.activo !== false).sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+  const cfgF = { opciones: opcionesFormato, otro: 'formato', buscar: true };
   $('#vista').innerHTML = `
     <h2>Entrada al almacén</h2>
-    <label>Producto<input id="e-nom" list="e-lista" placeholder="Escribe el nombre o elígelo de la lista" autocomplete="off"></label>
-    <datalist id="e-lista">${activos.map(p => `<option value="${esc(p.nombre)}"></option>`).join('')}</datalist>
+    <label>Producto<input id="e-nom" placeholder="Escribe el nombre o elígelo" autocomplete="off"></label>
+    <div id="e-sug" class="sug" hidden></div>
     <div id="e-estado" class="nota"></div>
-    <div id="e-catwrap" hidden><label>Categoría del producto nuevo<select id="e-cat">${CATEGORIAS.map(c => `<option>${esc(c)}</option>`).join('')}</select></label></div>
-    <label>Entra por<select id="e-tipo">${TIPOS.map(t => `<option>${t}</option>`).join('')}</select></label>
-    <div id="e-unwrap" hidden><label><span id="e-unt">Unidades por caja</span><input id="e-un" inputmode="numeric" placeholder="Ej: 24" autocomplete="off"></label></div>
+    <div id="e-catwrap" hidden><div class="campo"><span>Categoría del producto nuevo</span>${selector('e-cat', { titulo: 'Categoría', opciones: CATEGORIAS, valor: CATEGORIAS[0] })}</div></div>
+    <div class="campo"><span>Lo compré en</span>${selector('e-f1', { ...cfgF, titulo: 'Formato de compra', vacio: 'Elegir formato…' })}</div>
     <label><span id="e-cant-t">Cantidad</span><input id="e-cant" inputmode="numeric" placeholder="Ej: 2" autocomplete="off"></label>
-    <label><span id="e-pre-t">Precio de compra</span><input id="e-precio" inputmode="decimal" placeholder="Ej: 24.00" autocomplete="off"></label>
+    <label><span id="e-pre-t">Precio de compra de cada uno</span><input id="e-precio" inputmode="decimal" placeholder="Ej: 1000" autocomplete="off"></label>
+    <div id="e-n2w" hidden>
+      <div class="doble">
+        <div class="campo"><span id="e-n2t">Cada uno contiene</span>${selector('e-f2', { ...cfgF, titulo: 'Contiene', conVacio: true, vacio: 'Nada: se cuenta así' })}</div>
+        <label><span>¿Cuántos?</span><input id="e-p2" inputmode="numeric" placeholder="Ej: 24" autocomplete="off"></label>
+      </div>
+    </div>
+    <div id="e-n3w" hidden>
+      <div class="doble">
+        <div class="campo"><span id="e-n3t">Cada uno contiene</span>${selector('e-f3', { ...cfgF, titulo: 'Contiene', conVacio: true, vacio: 'Nada: se cuenta así' })}</div>
+        <label><span>¿Cuántos?</span><input id="e-p3" inputmode="numeric" placeholder="Ej: 20" autocomplete="off"></label>
+      </div>
+    </div>
     <label>Avisar cuando en almacén queden esta cantidad de unidades o menos (opcional, 0 = sin aviso)<input id="e-min" inputmode="numeric" placeholder="Ej: 24" autocomplete="off"></label>
     <div id="e-info" class="info"></div>
+    <div id="e-precios"></div>
     <button class="primario grande" id="e-ok">Registrar entrada</button>`;
+  enlazarSelectores($('#vista'));
 
-  let ult = '';
+  const bloque = crearBloquePrecios($('#e-precios'), {
+    titulo: 'Precio de venta en cafetería (opcional)',
+    nota: 'Escribe el precio de un formato y la app calcula los demás. Si lo dejas vacío, lo pones después al enviar a cafetería.'
+  });
+
   let ultProd = null;
   const productoActual = () => {
     const q = norm($('#e-nom').value);
     return q ? estado.productos.find(p => norm(p.nombre) === q) : undefined;
   };
 
-  const refrescar = () => {
+  /* Lee la cadena del formulario: formatos con cuántas unidades pequeñas trae cada uno. */
+  const leerCadena = () => {
+    const f1 = valorSel('e-f1'), f2 = valorSel('e-f2'), f3 = f2 ? valorSel('e-f3') : '';
+    const p2 = aEntero($('#e-p2').value), p3 = aEntero($('#e-p3').value);
+    const niveles = [];
+    if (f2) niveles.push({ nombre: f2, por: p2 });
+    if (f2 && f3) niveles.push({ nombre: f3, por: p3 });
+    const nombres = [f1, ...niveles.map(n => n.nombre)].filter(Boolean);
+    // unidades pequeñas por cada formato (null si falta algún número)
+    const unidades = nombres.map((_, i) => {
+      let u = 1;
+      for (let k = i; k < niveles.length; k++) { if (!niveles[k].por || niveles[k].por < 2) return null; u *= niveles[k].por; }
+      return u;
+    });
+    return { f1, niveles, nombres, unidades, ok: !!f1 && niveles.every(n => n.por >= 2) };
+  };
+
+  const formatosBloque = () => {
+    const c = leerCadena();
+    return c.nombres.map((n, i) => ({ nombre: n, unidades: c.unidades[i] }));
+  };
+
+  const refrescarBloque = () => bloque.actualizar(formatosBloque());
+
+  const refrescar = (soloTextos) => {
     const p = productoActual();
-    const tipo = $('#e-tipo').value;
     const nombre = $('#e-nom').value.trim();
-
-    const clave = (p ? p.id : '') + '|' + tipo;
-    if (clave !== ult) { ult = clave; $('#e-un').value = unidadesConocidas(p, tipo); }
     const idProd = p ? p.id : '';
-    if (idProd !== ultProd) { ultProd = idProd; $('#e-min').value = p && p.stockMinimo ? String(p.stockMinimo) : ''; }
+    if (idProd !== ultProd) {
+      ultProd = idProd;
+      $('#e-min').value = p && p.stockMinimo ? String(p.stockMinimo) : '';
+      const u = cadenaUltima(p);
+      ponerSel('e-f1', u ? u.f1 : '');
+      ponerSel('e-f2', u ? u.f2 : ''); $('#e-p2').value = u ? u.p2 : '';
+      ponerSel('e-f3', u ? u.f3 : ''); $('#e-p3').value = u ? u.p3 : '';
+      bloque.cargar(preciosGuardados(p));
+      refrescarBloque();
+    }
 
+    const c = leerCadena();
     $('#e-catwrap').hidden = !(nombre && !p);
-    $('#e-unwrap').hidden = tipo === 'Unidad';
-    $('#e-unt').textContent = `Unidades por ${nombreTipo(tipo)}`;
-    $('#e-cant-t').textContent = `Cantidad de ${nombreTipo(tipo, true)}`;
-    $('#e-pre-t').textContent = `Precio de compra de cada ${nombreTipo(tipo)}`;
+    $('#e-n2w').hidden = !c.f1;
+    $('#e-n3w').hidden = !(c.f1 && valorSel('e-f2'));
+    if (!valorSel('e-f2')) { ponerSel('e-f3', ''); $('#e-p3').value = ''; }
+    $('#e-cant-t').textContent = c.f1 ? `Cantidad de ${nombreTipo(c.f1, true)}` : 'Cantidad';
+    $('#e-pre-t').textContent = c.f1 ? `Precio de compra de cada ${nombreTipo(c.f1)}` : 'Precio de compra';
+    $('#e-n2t').textContent = c.f1 ? `Cada ${nombreTipo(c.f1)} contiene` : 'Cada uno contiene';
+    $('#e-n3t').textContent = valorSel('e-f2') ? `Cada ${nombreTipo(valorSel('e-f2'))} contiene` : 'Cada uno contiene';
 
     let estadoTxt = '';
     if (nombre && !p) estadoTxt = '➕ Producto nuevo: se creará al registrar la entrada. Elige su categoría.';
@@ -434,30 +767,55 @@ function vistaEntrada() {
     $('#e-estado').textContent = estadoTxt;
 
     const cant = aEntero($('#e-cant').value);
-    const por = tipo === 'Unidad' ? 1 : aEntero($('#e-un').value);
     const precio = aCentavos($('#e-precio').value);
     let t = '';
-    if (cant && por) {
-      t = `Entran <b>${cant * por}</b> unidades`;
-      if (precio) t += ` · costo por unidad <b>${dinU(precio / por)}</b> · total pagado ${din(Math.round(cant * precio))}`;
+    const total = c.unidades[0];
+    if (cant && total) {
+      t = `Entran <b>${cant * total}</b> ${c.nombres.length > 1 ? nombreTipo(c.nombres[c.nombres.length - 1], true) : 'unidades'}`;
+      if (precio) {
+        t += ` · total pagado ${din(Math.round(cant * precio))}`;
+        const costos = c.nombres.map((n, i) => i > 0 && c.unidades[i] && total ? `${nombreTipo(n)} <b class="num-calc">${dinU(precio * c.unidades[i] / total)}</b>` : null).filter(Boolean);
+        if (costos.length) t += `<br>Costo calculado: ${costos.join(' · ')}`;
+      }
     }
+    const camb = bloque.cambiados();
+    if (camb.length) t += `<br><b>⚠ Cambia el precio de venta</b> de ${camb.map(x => `${esc(x.nombre)} (${fmtPrecio(x.antes)} → ${x.ahora == null ? 'no se vende' : fmtPrecio(x.ahora)})`).join(', ')}. También afecta a lo que ya hay en cafetería.`;
     $('#e-info').innerHTML = t;
+    if (!soloTextos) { refrescarBloque(); const c2 = bloque.cambiados(); if (c2.length !== camb.length) refrescar(true); }
   };
 
-  ['#e-nom', '#e-tipo', '#e-un', '#e-cant', '#e-precio', '#e-min'].forEach(s => {
-    $(s).addEventListener('input', refrescar);
-    $(s).addEventListener('change', refrescar);
-  });
+  /* sugerencias propias para el nombre del producto */
+  const sug = $('#e-sug');
+  const pintarSug = () => {
+    const q = norm($('#e-nom').value);
+    const lista = q ? activos.filter(p => norm(p.nombre).includes(q) && norm(p.nombre) !== q).slice(0, 8) : activos.slice(0, 0);
+    sug.hidden = !lista.length;
+    sug.innerHTML = lista.map(p => `<button type="button" data-id="${esc(p.id)}">${esc(p.nombre)}</button>`).join('');
+    $$('#e-sug button').forEach(b => {
+      b.onclick = () => {
+        $('#e-nom').value = estado.productos.find(x => x.id === b.dataset.id).nombre;
+        sug.hidden = true;
+        refrescar();
+      };
+    });
+  };
+  $('#e-nom').addEventListener('input', () => { pintarSug(); refrescar(); });
+  ['#e-cant', '#e-precio'].forEach(s => $(s).addEventListener('input', () => refrescar(true)));
+  ['#e-p2', '#e-p3'].forEach(s => $(s).addEventListener('input', () => refrescar()));
+  ['#e-f1', '#e-f2', '#e-f3'].forEach(s => $(s).addEventListener('change', () => refrescar()));
+  $('#e-min').addEventListener('input', () => {});
+  bloque.alCambiar(() => refrescar(true));
   refrescar();
 
   $('#e-ok').onclick = async () => {
     const nombre = $('#e-nom').value.trim().replace(/\s+/g, ' ');
     if (!nombre) return aviso('Escribe el nombre del producto.', true);
-    const tipo = $('#e-tipo').value;
-    const por = tipo === 'Unidad' ? 1 : aEntero($('#e-un').value);
-    if (!por || (tipo !== 'Unidad' && por < 2)) return aviso(`Escribe cuántas unidades trae cada ${nombreTipo(tipo)} (2 o más).`, true);
+    const c = leerCadena();
+    if (!c.f1) return aviso('Elige en qué formato compraste.', true);
+    if (valorSel('e-f2') && !(aEntero($('#e-p2').value) >= 2)) return aviso(`Escribe cuántos ${nombreTipo(valorSel('e-f2'), true)} trae cada ${nombreTipo(c.f1)} (2 o más).`, true);
+    if (valorSel('e-f3') && !(aEntero($('#e-p3').value) >= 2)) return aviso(`Escribe cuántos ${nombreTipo(valorSel('e-f3'), true)} trae cada ${nombreTipo(valorSel('e-f2'))} (2 o más).`, true);
     const cant = aEntero($('#e-cant').value);
-    if (!cant) return aviso(`La cantidad de ${nombreTipo(tipo, true)} debe ser un número entero mayor que 0.`, true);
+    if (!cant) return aviso(`La cantidad de ${nombreTipo(c.f1, true)} debe ser un número entero mayor que 0.`, true);
     const precio = aCentavos($('#e-precio').value);
     if (!precio) return aviso('Falta el precio de compra (mayor que 0, con máximo 2 decimales).', true);
     const minTxt = $('#e-min').value.trim();
@@ -466,14 +824,19 @@ function vistaEntrada() {
       min = aEnteroCero(minTxt);
       if (min === null) return aviso('El aviso de stock mínimo debe ser un número entero (0 si no quieres aviso).', true);
     }
+    const p = productoActual();
+    const v = bloque.leer();
+    const datos = {
+      nombre, categoria: valorSel('e-cat'), formato: c.f1, niveles: c.niveles, cantidad: cant, precioCompra: precio, stockMinimo: min
+    };
+    if (v.hayPrecio || (p && bloque.huboCambios())) { datos.precios = v.precios; datos.ref = v.ref; datos.refPrecio = v.refPrecio; datos.manuales = v.manuales; }
+    if (!p && !v.hayPrecio) delete datos.precios;
 
     const boton = $('#e-ok');
     boton.disabled = true;
     try {
-      const r = await DB.registrarEntrada({
-        nombre, categoria: $('#e-cat').value, tipo, unidadesPor: por, cantidad: cant, precioCompra: precio, stockMinimo: min
-      });
-      aviso(`${r.nuevo ? 'Producto nuevo creado. ' : ''}Entrada registrada: ${cant} ${nombreTipo(tipo, cant !== 1)} de ${r.producto.nombre}`);
+      const r = await DB.registrarEntrada(datos);
+      aviso(`${r.nuevo ? 'Producto nuevo creado. ' : ''}Entrada registrada: ${cant} ${nombreTipo(c.f1, cant !== 1)} de ${r.producto.nombre}`);
       await recargar();
     } catch (e) {
       boton.disabled = false;
@@ -495,112 +858,124 @@ function vistaSalida() {
     return;
   }
 
+  let sel = estado.salidaProd && disp.some(p => p.id === estado.salidaProd) ? estado.salidaProd : disp[0].id;
+  const prodActual = () => disp.find(p => p.id === sel);
+
   $('#vista').innerHTML = `
     <h2>Salida a cafetería</h2>
     <label>Buscar producto<input id="s-buscar" type="search" autocomplete="off" placeholder="Escribe parte del nombre"></label>
-    <label>Producto<select id="s-prod" size="6"></select></label>
-    <label>Sale por<select id="s-tipo">${TIPOS.map(t => `<option>${t}</option>`).join('')}</select></label>
-    <div id="s-unwrap" hidden><label><span id="s-unt">Unidades por caja</span><input id="s-un" inputmode="numeric" placeholder="Ej: 24" autocomplete="off"></label></div>
+    <div id="s-lista" class="lista-sel"></div>
+    <div class="campo"><span>Sale en</span><span id="s-fwrap"></span></div>
     <label><span id="s-cant-t">Cantidad</span><input id="s-cant" inputmode="numeric" placeholder="Ej: 1" autocomplete="off"></label>
-    <label><span id="s-pre-t">Precio de venta</span><input id="s-precio" inputmode="decimal" placeholder="Ej: 45.00" autocomplete="off"></label>
+    <div id="s-precios"></div>
     <div id="s-info" class="info"></div>
     <button class="primario grande" id="s-ok">Enviar a cafetería</button>`;
 
-  const selProd = $('#s-prod');
-  const prodActual = () => disp.find(p => p.id === selProd.value);
-  let ult = '';
+  const bloque = crearBloquePrecios($('#s-precios'), {
+    titulo: 'Precios de venta en cafetería',
+    nota: 'Escribe el precio de un formato y la app calcula los demás (siempre redondeando hacia arriba). Quita la marca de los formatos que no se vendan.'
+  });
+
+  const pintarSelectorFormato = () => {
+    const p = prodActual();
+    const nombres = ordenFormatos(p).map(x => x.nombre);
+    const previo = valorSel('s-f');
+    const valor = nombres.includes(previo) ? previo : (p.refPres && nombres.includes(p.refPres) ? p.refPres : nombres[0]);
+    $('#s-fwrap').innerHTML = selector('s-f', { titulo: 'Formato en que sale', opciones: nombres, valor });
+    enlazarSelectores($('#s-fwrap'));
+    $('#s-f').addEventListener('change', refrescar);
+  };
+
+  let ultProd = null;
+  const cargarProducto = () => {
+    const p = prodActual();
+    if (!p || p.id === ultProd) return;
+    ultProd = p.id;
+    estado.salidaProd = p.id;
+    $('#s-fwrap').innerHTML = '';
+    pintarSelectorFormato();
+    bloque.cargar(preciosGuardados(p));
+    bloque.actualizar(ordenFormatos(p).map(x => ({ nombre: x.nombre, unidades: x.unidades })));
+  };
 
   const refrescar = () => {
     const p = prodActual();
-    const tipo = $('#s-tipo').value;
-
-    const clave = (p ? p.id : '') + '|' + tipo;
-    if (clave !== ult) {
-      ult = clave;
-      $('#s-un').value = unidadesConocidas(p, tipo);
-      const pr = p && p.presentaciones.find(x => x.nombre === tipo);
-      $('#s-precio').value = pr && pr.precioVenta != null ? din(pr.precioVenta) : '';
-    }
-
-    $('#s-unwrap').hidden = tipo === 'Unidad';
-    $('#s-unt').textContent = `Unidades por ${nombreTipo(tipo)}`;
-    $('#s-cant-t').textContent = `Cantidad de ${nombreTipo(tipo, true)}`;
-    $('#s-pre-t').textContent = `Precio de venta de cada ${nombreTipo(tipo)}`;
-
     if (!p) { $('#s-info').textContent = ''; return; }
+    const tipo = valorSel('s-f');
+    const pr = p.presentaciones.find(x => x.nombre === tipo);
+    $('#s-cant-t').textContent = `Cantidad de ${nombreTipo(tipo, true)}`;
     const s = st[p.id] || { almacen: 0, cafeteria: 0 };
     const cant = aEntero($('#s-cant').value);
-    const por = tipo === 'Unidad' ? 1 : aEntero($('#s-un').value);
-    const precio = aCentavos($('#s-precio').value);
+    const por = pr ? pr.unidades : null;
     let t = `En almacén: ${s.almacen} u · En cafetería: ${s.cafeteria} u`;
+    let costoU = null;
     if (cant && por) {
       const u = cant * por;
       t += `<br>Se pasan <b>${u}</b> unidades`;
       t += u > s.almacen ? ' — <b class="mal">no alcanza en almacén</b>' : ` · en almacén quedarán ${s.almacen - u} u`;
+      const costo = costoFIFO(p.id, u);
+      if (costo != null) costoU = costo / u;
     }
-    if (precio && por) {
-      const precioU = precio / por;
-      t += `<br>Cada unidad sale a <b>${dinU(precioU)}</b>` + (cant ? ` · total ${din(Math.round(cant * precio))}` : '');
-      const pr = p.presentaciones.find(x => x.nombre === tipo);
-      if (pr && pr.precioVenta != null && pr.precioVenta !== precio) {
-        t += `<br><b>Cambia el precio de venta:</b> ${din(pr.precioVenta)} → ${din(precio)}`;
-      }
-      // costo y margen según los lotes
-      const costo = cant ? costoFIFO(p.id, cant * por) : null;
-      if (costo != null) {
-        const cu = costo / (cant * por);
-        const margen = precioU - cu;
-        const pct = precioU > 0 ? Math.round(margen / precioU * 100) : 0;
-        t += `<br>Costo por unidad (según los lotes): <b>${dinU(cu)}</b> · margen <b>${dinU(margen)}</b> (${pct}%)`;
-        if (margen < 0) t += `<br><b class="mal">⚠ Vendes por debajo del costo: pierdes ${dinU(-margen)} por unidad.</b>`;
+    if (costoU == null) costoU = costoUltimaCompra(p.id);
+    const v = bloque.leer();
+    const filas = bloque.filas().filter(f => f.vender && f.valor != null && f.unidades);
+    if (costoU != null && filas.length) {
+      t += `<br>Costo por unidad (según los lotes): <b>${dinU(costoU)}</b>`;
+      for (const f of filas) {
+        const pu = f.valor / f.unidades;
+        const margen = pu - costoU;
+        const pct = pu > 0 ? Math.round(margen / pu * 100) : 0;
+        t += `<br>${esc(f.nombre)}: ${fmtPrecio(f.valor)} → cada unidad ${dinU(pu)} · margen <b>${dinU(margen)}</b> (${pct}%)${margen < 0 ? ' <b class="mal">⚠ por debajo del costo</b>' : ''}`;
       }
       const rep = costoUltimaCompra(p.id);
-      if (rep != null && precioU < rep && !(costo != null && precioU < costo / (cant * por))) {
-        t += `<br><b class="mal">⚠ La última compra te costó ${dinU(rep)} por unidad: con este precio no podrías reponer.</b>`;
-      }
+      const bajoRep = filas.filter(f => rep != null && f.valor / f.unidades < rep && f.valor / f.unidades >= costoU);
+      if (bajoRep.length) t += `<br><b class="mal">⚠ La última compra te costó ${dinU(rep)} por unidad: con ${bajoRep.map(f => f.nombre).join(', ')} no podrías reponer.</b>`;
     }
+    const cambios = filas.filter(f => { const x = p.presentaciones.find(q => q.nombre === f.nombre); return x && x.precioVenta != null && x.precioVenta !== f.valor; });
+    if (cambios.length) t += `<br><b>Cambia el precio de venta</b> de ${cambios.map(f => f.nombre).join(', ')}: también afecta a lo que ya hay en cafetería.`;
+    void v;
     $('#s-info').innerHTML = t;
   };
 
   const llenarProductos = () => {
     const q = norm($('#s-buscar').value);
-    const previo = selProd.value;
     const lista = disp.filter(p => norm(p.nombre).includes(q));
-    selProd.innerHTML = lista.map(p => `<option value="${esc(p.id)}">${esc(p.nombre)} — ${st[p.id].almacen} u</option>`).join('');
-    if (lista.some(p => p.id === previo)) selProd.value = previo;
-    else if (lista.length) selProd.selectedIndex = 0;
+    if (lista.length && !lista.some(p => p.id === sel)) sel = lista[0].id;
+    $('#s-lista').innerHTML = lista.map(p => `<button type="button" data-id="${esc(p.id)}" class="${p.id === sel ? 'on' : ''}">${esc(p.nombre)} — ${st[p.id].almacen} u</button>`).join('') || '<p class="vacio">Ningún producto con ese texto.</p>';
+    $$('#s-lista button').forEach(b => {
+      b.onclick = () => { sel = b.dataset.id; llenarProductos(); };
+    });
+    cargarProducto();
     refrescar();
   };
 
+  bloque.alCambiar(refrescar);
   $('#s-buscar').addEventListener('input', llenarProductos);
-  selProd.addEventListener('change', refrescar);
-  ['#s-tipo', '#s-un', '#s-cant', '#s-precio'].forEach(s => {
-    $(s).addEventListener('input', refrescar);
-    $(s).addEventListener('change', refrescar);
-  });
+  $('#s-cant').addEventListener('input', refrescar);
   llenarProductos();
 
   $('#s-ok').onclick = async () => {
     const p = prodActual();
     if (!p) return aviso('Elige un producto.', true);
-    const tipo = $('#s-tipo').value;
-    const por = tipo === 'Unidad' ? 1 : aEntero($('#s-un').value);
-    if (!por || (tipo !== 'Unidad' && por < 2)) return aviso(`Escribe cuántas unidades trae cada ${nombreTipo(tipo)} (2 o más).`, true);
+    const tipo = valorSel('s-f');
+    const pr = p.presentaciones.find(x => x.nombre === tipo);
     const cant = aEntero($('#s-cant').value);
     if (!cant) return aviso(`La cantidad de ${nombreTipo(tipo, true)} debe ser un número entero mayor que 0.`, true);
-    const precio = aCentavos($('#s-precio').value);
-    if (!precio) return aviso('Falta el precio de venta (mayor que 0, con máximo 2 decimales).', true);
+    const v = bloque.leer();
+    if (!v.hayPrecio) return aviso('Falta el precio de venta de al menos un formato.', true);
 
-    const costo = costoFIFO(p.id, cant * por);
-    if (costo != null && precio / por < costo / (cant * por)) {
-      const cu = costo / (cant * por);
-      if (!confirm(`Vas a vender por debajo del costo: cada unidad te costó ${dinU(cu)} y la vendes a ${dinU(precio / por)}.\n\n¿Enviar de todas formas?`)) return;
+    const u = cant * pr.unidades;
+    const costo = costoFIFO(p.id, u);
+    if (costo != null) {
+      const cu = costo / u;
+      const bajo = bloque.filas().filter(f => f.vender && f.valor != null && f.unidades && f.valor / f.unidades < cu);
+      if (bajo.length && !confirm(`Vas a vender por debajo del costo: cada unidad te costó ${dinU(cu)} y con ${bajo.map(f => `${f.nombre} (${dinU(f.valor / f.unidades)} por unidad)`).join(', ')} pierdes dinero.\n\n¿Enviar de todas formas?`)) return;
     }
 
     const boton = $('#s-ok');
     boton.disabled = true;
     try {
-      await DB.enviarACafeteria({ productoId: p.id, tipo, unidadesPor: por, cantidad: cant, precioVenta: precio });
+      await DB.enviarACafeteria({ productoId: p.id, tipo, unidadesPor: pr.unidades, cantidad: cant, precios: v.precios, ref: v.ref, refPrecio: v.refPrecio, manuales: v.manuales });
       aviso(`Enviado a cafetería: ${cant} ${nombreTipo(tipo, cant !== 1)} de ${p.nombre}`);
       await recargar();
     } catch (e) {

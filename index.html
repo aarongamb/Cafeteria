@@ -71,6 +71,45 @@
   header { display:flex; justify-content:space-between; align-items:center; gap:8px; }
   header button { min-height:34px; padding:6px 12px; background:rgba(255,255,255,.15); color:#fff; font-size:13px; font-weight:400; }
   #titulo { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .campo { margin:10px 0; font-size:14px; color:var(--suave); }
+  .campo > span { display:block; }
+  .sel { display:flex; justify-content:space-between; align-items:center; width:100%; margin-top:4px; padding:12px; min-height:48px; border:1px solid var(--borde); border-radius:8px; background:#fff; color:var(--texto); text-align:left; }
+  .sel .sel-flecha { color:var(--suave); margin-left:8px; }
+  .sel.vacio-sel .sel-txt { color:var(--suave); }
+  #selector { position:fixed; inset:0; z-index:35; background:rgba(0,0,0,.45); display:flex; align-items:flex-end; justify-content:center; }
+  #selector[hidden] { display:none; }
+  .sel-hoja { background:#fff; width:100%; max-width:640px; max-height:80vh; display:flex; flex-direction:column; border-radius:16px 16px 0 0; padding:14px 14px calc(14px + env(safe-area-inset-bottom)); }
+  .sel-hoja h3 { margin:0 0 8px; font-size:17px; }
+  .sel-lista { overflow:auto; margin:6px 0; }
+  .sel-lista button { display:block; width:100%; text-align:left; background:#fff; border-bottom:1px solid var(--borde); border-radius:0; padding:14px 8px; min-height:50px; font-size:17px; }
+  .sel-lista button.on { background:var(--crema); font-weight:700; }
+  .sel-lista button.suave { color:var(--suave); }
+  .sel-otro { display:flex; gap:8px; margin-top:8px; }
+  .sel-otro input { margin:0; flex:1; }
+  .lista-sel { max-height:230px; overflow:auto; border:1px solid var(--borde); border-radius:8px; background:#fff; margin:4px 0 10px; }
+  .lista-sel button { display:block; width:100%; text-align:left; background:#fff; border-bottom:1px solid var(--borde); border-radius:0; padding:12px; }
+  .lista-sel button.on { background:var(--cafe); color:#fff; }
+  .sug { border:1px solid var(--borde); border-radius:8px; background:#fff; margin-top:4px; max-height:200px; overflow:auto; }
+  .sug[hidden] { display:none; }
+  .sug button { display:block; width:100%; text-align:left; background:#fff; border-bottom:1px solid var(--borde); border-radius:0; padding:12px; }
+  .doble { display:grid; grid-template-columns:minmax(0,1.3fr) minmax(0,1fr); gap:8px; }
+  .doble input { margin-top:4px; }
+  .bloque-precios { margin:14px 0; padding:12px; background:#fff; border:1px solid var(--borde); border-radius:10px; }
+  .bloque-precios h3 { margin:0 0 4px; font-size:16px; }
+  .fila-precio { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) 40px; gap:8px; align-items:center; padding:8px 0; border-top:1px solid var(--borde); }
+  .fila-precio:first-of-type { border-top:0; }
+  .fila-precio .casilla { margin:0; font-size:15px; }
+  .fila-precio input.vp-i { margin:0; padding:10px; text-align:right; font-weight:700; }
+  .fila-precio small { color:var(--suave); font-weight:400; }
+  .fila-precio .vp-e { grid-column:1 / 4; font-size:12px; margin-top:-4px; }
+  .fila-precio .vp-r { padding:0; min-height:40px; width:40px; visibility:hidden; }
+  .fila-precio.es-manual .vp-r { visibility:visible; }
+  input.num-calc, .num-calc { color:#1565c0; }
+  input.num-manual, .num-manual { color:#d9730d; }
+  input.num-calc { background:#eef5fd; }
+  input.num-manual { background:#fff4e8; }
+  .leyenda { font-size:12px; color:var(--suave); }
+  .leyenda .num-calc, .leyenda .num-manual { font-weight:700; }
   #bloqueo { position:fixed; inset:0; z-index:30; background:var(--crema); display:flex; align-items:flex-start; justify-content:center; overflow:auto; padding:24px 16px; }
   #bloqueo[hidden] { display:none; }
   .bloqueo-caja { width:100%; max-width:420px; background:#fff; border:1px solid var(--borde); border-radius:12px; padding:20px; margin-top:6vh; }
@@ -94,6 +133,7 @@
 </nav>
 <div id="panel"></div>
 <div id="bloqueo" hidden></div>
+<div id="selector" hidden></div>
 <div id="aviso"></div>
 <script src="db.js"></script>
 <script src="seguridad.js"></script>
