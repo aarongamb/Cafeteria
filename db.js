@@ -15,9 +15,9 @@
 
 const DB = (() => {
   const NOMBRE = 'cafeteria';
-  const VERSION = 3; // v2 añadió "movimientos" y v3 añade "dependientes"; los datos anteriores se conservan
+  const VERSION = 4; // v2 añadió "movimientos", v3 "dependientes" y v4 "envios"; los datos anteriores se conservan
   const MOTIVOS = ['Conteo físico', 'Rotura', 'Merma', 'Pérdida o robo', 'Vencido', 'Error de registro', 'Otro'];
-  const ALMACENES = ['productos', 'lotes', 'pendientes', 'config', 'movimientos', 'dependientes'];
+  const ALMACENES = ['productos', 'lotes', 'pendientes', 'config', 'movimientos', 'dependientes', 'envios'];
   const OBLIGATORIOS = ['productos', 'lotes', 'pendientes', 'config', 'movimientos']; // 'dependientes' es opcional en copias antiguas
   let _db = null;
   let _orden = 0;
@@ -26,7 +26,7 @@ const DB = (() => {
     if (_db) return Promise.resolve(_db);
     return new Promise((resolve, reject) => {
       const req = indexedDB.open(NOMBRE, VERSION);
-      req.onupgradeneeded = () => {
+      req.onupgradeneeded = ev => {
         const db = req.result;
         if (!db.objectStoreNames.contains('productos')) db.createObjectStore('productos', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('lotes')) {
@@ -37,6 +37,24 @@ const DB = (() => {
         if (!db.objectStoreNames.contains('config')) db.createObjectStore('config', { keyPath: 'clave' });
         if (!db.objectStoreNames.contains('movimientos')) db.createObjectStore('movimientos', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('dependientes')) db.createObjectStore('dependientes', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('envios')) {
+          db.createObjectStore('envios', { keyPath: 'id' });
+          // Lo que ya se había enviado a cafetería antes de que existiera este registro: un envío por lote, en unidades.
+          if (ev.oldVersion >= 1) {
+            const t = req.transaction;
+            t.objectStore('productos').getAll().onsuccess = e1 => {
+              const prods = e1.target.result;
+              t.objectStore('lotes').getAll().onsuccess = e2 => {
+                for (const l of e2.target.result) {
+                  if (!(l.cafeteria > 0)) continue;
+                  const p = prods.find(x => x.id === l.productoId);
+                  const base = p && p.presentaciones.find(x => x.unidades === 1);
+                  t.objectStore('envios').put({ id: 'previo-' + l.id, fecha: l.fecha, productoId: l.productoId, formato: base ? base.nombre : 'Unidad', cantidad: l.cafeteria, unidadesPor: 1, unidades: l.cafeteria });
+                }
+              };
+            };
+          }
+        }
       };
       req.onblocked = () => reject(new Error('Hay otra ventana de la app abierta. Ciérrala y vuelve a abrir.'));
       req.onsuccess = () => {
@@ -106,6 +124,64 @@ const DB = (() => {
   }
 
   /* Anota un movimiento suelto en el registro (por ejemplo, cambios de seguridad). */
+  /* ---------- sincronización con la app de los dependientes ---------- */
+
+  const aB64 = u8 => btoa(String.fromCharCode(...u8));
+  async function huellaCodigo(codigo, salt, iter) {
+    const llave = await crypto.subtle.importKey('raw', new TextEncoder().encode(codigo), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, llave, 256);
+    return aB64(new Uint8Array(bits));
+  }
+
+  async function listarEnvios() {
+    const db = await abrir();
+    return pedir(db.transaction('envios').objectStore('envios').getAll());
+  }
+
+  /* Archivo de catálogo para la tablet de los dependientes. Sin costos, sin lotes, sin tu contraseña.
+     Los códigos de los dependientes van como huella (no en claro). Siempre completo. */
+  async function generarCatalogo() {
+    const db = await abrir();
+    const tx = db.transaction(['productos', 'dependientes', 'envios', 'config']);
+    const [prods, deps, envios, version, est] = await Promise.all([
+      pedir(tx.objectStore('productos').getAll()), pedir(tx.objectStore('dependientes').getAll()),
+      pedir(tx.objectStore('envios').getAll()), pedir(tx.objectStore('config').get('versionCatalogo')),
+      pedir(tx.objectStore('config').get('establecimiento'))
+    ]);
+    const activos = prods.filter(p => p.activo !== false);
+    const ids = new Set(activos.map(p => p.id));
+    const dependientes = [];
+    for (const dep of deps.filter(x => !x.eliminado)) {
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      dependientes.push({ id: dep.id, nombre: dep.nombre, activo: dep.activo !== false, salt: aB64(salt), hash: await huellaCodigo(dep.codigo, salt, 100000), iter: 100000 });
+    }
+    return {
+      app: 'cafeteria-catalogo', formato: 1, generado: Date.now(),
+      establecimiento: est ? est.valor : 'Cafetería', version: version ? version.valor : 0,
+      productos: activos.map(p => ({
+        id: p.id, nombre: p.nombre, categoria: p.categoria,
+        formatos: p.presentaciones.map(f => ({ nombre: f.nombre, unidades: f.unidades, precio: f.precioVenta == null ? null : f.precioVenta }))
+      })),
+      dependientes,
+      envios: envios.filter(e => ids.has(e.productoId)).sort((a, b) => a.fecha - b.fecha)
+        .map(e => ({ id: e.id, fecha: e.fecha, productoId: e.productoId, formato: e.formato, cantidad: e.cantidad, unidadesPor: e.unidadesPor, unidades: e.unidades }))
+    };
+  }
+
+  /* El administrador confirma que ya pasó el archivo a la tablet: se limpian los avisos. */
+  async function marcarSincronizado() {
+    const db = await abrir();
+    const tx = db.transaction(['pendientes', 'config', 'movimientos'], 'readwrite');
+    const fin = terminar(tx);
+    fin.catch(() => {});
+    const version = await pedir(tx.objectStore('config').get('versionCatalogo'));
+    const n = (await pedir(tx.objectStore('pendientes').getAllKeys())).length;
+    tx.objectStore('pendientes').clear();
+    tx.objectStore('config').put({ clave: 'ultimaSync', valor: Date.now() });
+    registrar(tx, 'sincronizacion', null, `Catálogo versión ${version ? version.valor : 0} pasado a los dependientes (${n} cambio${n === 1 ? '' : 's'} sincronizado${n === 1 ? '' : 's'})`);
+    await fin;
+  }
+
   async function anotar(tipo, texto) {
     const db = await abrir();
     const tx = db.transaction(['movimientos'], 'readwrite');
@@ -328,7 +404,7 @@ const DB = (() => {
     validarCantidad(cantidad);
 
     const db = await abrir();
-    const tx = db.transaction(['productos', 'lotes', 'pendientes', 'config', 'movimientos'], 'readwrite');
+    const tx = db.transaction(['productos', 'lotes', 'pendientes', 'config', 'movimientos', 'envios'], 'readwrite');
     const fin = terminar(tx);
     fin.catch(() => {});
     const prods = tx.objectStore('productos');
@@ -383,6 +459,7 @@ const DB = (() => {
 
     const textoEnvio = `${cantidad} × ${tipo}${por > 1 ? ` de ${por} u` : ''} de ${p.nombre} (${unidades} u)`;
     pend.put({ id: nuevoId(), tipo: 'envio', texto: `Enviado a cafetería: ${textoEnvio}`, fecha: Date.now() });
+    tx.objectStore('envios').put({ id: nuevoId(), fecha: Date.now(), productoId: p.id, formato: tipo, cantidad, unidadesPor: por, unidades });
     const precioEnv = pr.precioVenta != null ? ` · precio ${din(pr.precioVenta)} por ${tipo.toLowerCase()}` : '';
     registrar(tx, 'salida', p, `Salida a cafetería: ${textoEnvio}${precioEnv} · costo ${din(Math.round(costo))}`);
     await fin;
@@ -711,6 +788,6 @@ const DB = (() => {
     listarProductos, listarLotes, listarPendientes, listarMovimientos, listarDependientes, leerConfig, guardarConfig, anotar,
     guardarEstablecimiento, guardarDependiente, cambiarEstadoDependiente, eliminarDependiente,
     registrarEntrada, enviarACafeteria, precioProporcional, editarProducto, ajustarAlmacen, corregirCostoLote, anularEntrada,
-    exportarTodo, marcarCopia, restaurarTodo
+    exportarTodo, marcarCopia, restaurarTodo, generarCatalogo, marcarSincronizado, listarEnvios
   };
 })();

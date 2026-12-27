@@ -144,10 +144,11 @@ function verPendientes() {
   const items = [...estado.pendientes].sort((a, b) => b.fecha - a.fecha);
   abrirPanel(`
     <h2>Cambios sin sincronizar</h2>
-    <p class="nota">Versión actual del catálogo: ${estado.version}. Estos cambios todavía no están en la tablet de los dependientes. (El botón para generar el archivo llega más adelante.)</p>
+    <p class="nota">Versión actual del catálogo: ${estado.version}. Estos cambios todavía no están en la tablet de los dependientes.</p>
     <ul class="lista-simple">${items.map(i => `<li>${esc(i.texto)}<small>${esc(fechaHora(i.fecha))}</small></li>`).join('')}</ul>
-    <div class="acciones"><button class="sec" id="p-cerrar">Cerrar</button></div>`);
+    <div class="acciones"><button class="sec" id="p-cerrar">Cerrar</button><button class="primario" id="p-sync">Generar archivo</button></div>`);
   $('#p-cerrar').onclick = cerrarPanel;
+  $('#p-sync').onclick = () => { cerrarPanel(); estado.pestana = 'mas'; estado.sub = 'sync'; pintar(); window.scrollTo(0, 0); };
 }
 
 /* ---------- formatos ---------- */
@@ -1032,16 +1033,19 @@ function vistaSalida() {
 function vistaMas() {
   if (estado.sub === 'dependientes') return vistaDependientes();
   if (estado.sub === 'ajustes') return vistaAjustes();
+  if (estado.sub === 'sync') return vistaSync();
   if (estado.sub === 'registro') return vistaRegistro();
   if (estado.sub === 'copia') return vistaCopia();
   const vivos = estado.dependientes.filter(d => !d.eliminado);
   const activos = vivos.filter(d => d.activo).length;
   $('#vista').innerHTML = `
     <h2>Más opciones</h2>
+    <div class="tarjeta" id="m-sync"><b>Sincronizar con dependientes</b><div class="stock">${estado.pendientes.length ? `⚠ ${estado.pendientes.length} cambio${estado.pendientes.length === 1 ? '' : 's'} sin sincronizar · ` : ''}versión ${estado.version} · genera el archivo para la tablet</div></div>
     <div class="tarjeta" id="m-deps"><b>Dependientes</b><div class="stock">${vivos.length ? `${activos} activo${activos === 1 ? '' : 's'} de ${vivos.length} · nombres y códigos` : 'Todavía no hay dependientes'}</div></div>
     <div class="tarjeta" id="m-ajustes"><b>Ajustes</b><div class="stock">Nombre del establecimiento y contraseña del administrador</div></div>
     <div class="tarjeta" id="m-registro"><b>Registro de movimientos</b><div class="stock">Todo lo que entra, sale, se ajusta, se corrige o cambia de precio, con fecha.</div></div>
     <div class="tarjeta" id="m-copia"><b>Copia de seguridad</b><div class="stock">Última copia: ${estado.ultimaCopia ? esc(fechaHora(estado.ultimaCopia)) : 'ninguna todavía'}</div></div>`;
+  $('#m-sync').onclick = () => { estado.sub = 'sync'; pintar(); };
   $('#m-deps').onclick = () => { estado.sub = 'dependientes'; pintar(); };
   $('#m-ajustes').onclick = () => { estado.sub = 'ajustes'; pintar(); };
   $('#m-registro').onclick = () => { estado.sub = 'registro'; estado.limiteReg = 100; pintar(); };
@@ -1049,6 +1053,67 @@ function vistaMas() {
 }
 
 function volverAMas() { estado.sub = ''; pintar(); window.scrollTo(0, 0); }
+
+/* ---------- sincronizar con la tablet de los dependientes ---------- */
+
+let _catalogoGenerado = null;
+
+async function vistaSync() {
+  const ultima = await DB.leerConfig('ultimaSync', null);
+  $('#vista').innerHTML = `
+    <button class="sec volver" id="y-volver">← Más</button>
+    <h2>Sincronizar con dependientes</h2>
+    <p class="nota">Versión del catálogo: <b>${estado.version}</b> · ${estado.pendientes.length ? `<b>${estado.pendientes.length} cambio${estado.pendientes.length === 1 ? '' : 's'} sin sincronizar</b>` : 'todo sincronizado'} · última vez: ${ultima ? esc(fechaHora(ultima)) : 'nunca'}</p>
+    <p class="nota">El archivo lleva los productos con sus precios de venta, los envíos a cafetería (tal como los enviaste) y los dependientes. No lleva costos, ni lotes, ni tu contraseña. Siempre va completo.</p>
+    <button class="primario grande" id="y-gen">Generar archivo de catálogo</button>
+    <div id="y-res"></div>`;
+  $('#y-volver').onclick = volverAMas;
+  $('#y-gen').onclick = async () => {
+    const b = $('#y-gen');
+    b.disabled = true;
+    try {
+      const c = await DB.generarCatalogo();
+      _catalogoGenerado = c;
+      const texto = JSON.stringify(c);
+      const d = new Date(c.generado);
+      const p2 = n => String(n).padStart(2, '0');
+      const nombre = `catalogo-v${c.version}-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}.json`;
+      $('#y-res').innerHTML = `
+        <div class="tarjeta"><b>Archivo listo</b><div class="stock">${c.productos.length} productos · ${c.dependientes.length} dependientes · ${c.envios.length} envíos · ${esc(nombre)}</div></div>
+        <p class="nota">Pásalo a la tablet de los dependientes (Bluetooth o WhatsApp). Es solo para ellos: lleva los códigos como huella, no en claro, pero no lo publiques.</p>
+        <button class="primario grande" id="y-desc">Descargar archivo</button>
+        <button class="sec grande" id="y-comp" style="margin-top:8px">Compartir…</button>
+        <button class="sec grande" id="y-cop" style="margin-top:8px">Copiar el texto</button>
+        <h3 style="margin-top:22px">Cuando la tablet ya lo tenga</h3>
+        <button class="sec grande" id="y-hecho">Ya lo pasé: limpiar los avisos</button>`;
+      const archivo = () => new File([texto], nombre, { type: 'application/json' });
+      $('#y-desc').onclick = () => {
+        const url = URL.createObjectURL(new Blob([texto], { type: 'application/json' }));
+        const a = document.createElement('a');
+        a.href = url; a.download = nombre;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        aviso('Archivo descargado');
+      };
+      $('#y-comp').onclick = async () => {
+        try {
+          const f = archivo();
+          if (navigator.canShare && navigator.canShare({ files: [f] })) await navigator.share({ files: [f], title: nombre });
+          else await navigator.share({ title: nombre, text: texto });
+        } catch (e) { if (e && e.name !== 'AbortError') aviso('No se pudo compartir: usa Descargar o Copiar.', true); }
+      };
+      $('#y-cop').onclick = async () => {
+        try { await navigator.clipboard.writeText(texto); aviso('Texto copiado: pégalo en la tablet'); } catch (e) { aviso('No se pudo copiar: usa Descargar.', true); }
+      };
+      $('#y-hecho').onclick = async () => {
+        if (!confirm('¿La tablet de los dependientes ya importó este archivo? Se borrarán los avisos de cambios pendientes.')) return;
+        try { await DB.marcarSincronizado(); aviso('Sincronizado'); await recargar(); } catch (e) { aviso(e.message || 'No se pudo.', true); }
+      };
+    } catch (e) {
+      aviso(e.message || 'No se pudo generar el archivo.', true);
+    } finally { b.disabled = false; }
+  };
+}
 
 /* ---------- dependientes ---------- */
 
